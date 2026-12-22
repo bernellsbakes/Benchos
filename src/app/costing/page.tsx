@@ -60,6 +60,12 @@ interface SavedVolumes {
   plannedWholesaleUnits: number;
 }
 
+interface SavedBakeDayOption {
+  id: string;
+  bakeDate: string;
+  status: string;
+}
+
 const DEFAULT_CONFIG: BakeryFinancialConfig = {
   dailyFixedOverhead: 0,
   defaultBakerHourlyWage: 22,
@@ -281,6 +287,12 @@ export default function CostingPage() {
     {}
   );
 
+  // Saved Bake Days Sync
+  const [savedBakeDays, setSavedBakeDays] = useState<SavedBakeDayOption[]>([]);
+  const [selectedBakeDayId, setSelectedBakeDayId] = useState<string>('');
+  const [syncingBakeDay, setSyncingBakeDay] = useState<boolean>(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+
   const [ingredientSearch, setIngredientSearch] = useState('');
   const [onlyUsedIngredients, setOnlyUsedIngredients] = useState(false);
 
@@ -324,6 +336,7 @@ export default function CostingPage() {
           addRes,
           subRes,
           subLinesRes,
+          daysRes,
         ] = await Promise.all([
           supabase
             .from('ingredients')
@@ -382,6 +395,12 @@ export default function CostingPage() {
             .select('sub_recipe_id, ingredient_id, weight_g, sort_order')
             .eq('bakery_id', activeBakeryId)
             .order('sort_order', { ascending: true }),
+          supabase
+            .from('bake_days')
+            .select('id, bake_date, status')
+            .eq('bakery_id', activeBakeryId)
+            .order('bake_date', { ascending: false })
+            .limit(30),
         ]);
 
         if (!active) return;
@@ -395,7 +414,8 @@ export default function CostingPage() {
           skuFinRes.error ||
           addRes.error ||
           subRes.error ||
-          subLinesRes.error;
+          subLinesRes.error ||
+          daysRes.error;
 
         if (firstErr) {
           throw new Error(firstErr.message);
@@ -476,7 +496,6 @@ export default function CostingPage() {
           };
         });
 
-        // Sub-recipes & lines
         const subLinesBySub = new Map<string, SubRecipeLineRecord[]>();
         for (const row of subLinesRes.data ?? []) {
           const list = subLinesBySub.get(row.sub_recipe_id) ?? [];
@@ -498,7 +517,6 @@ export default function CostingPage() {
           })
         );
 
-        // SKU additions
         const loadedAdditionsBySku: Record<string, SkuAdditionRecord[]> = {};
         for (const row of addRes.data ?? []) {
           const list = loadedAdditionsBySku[row.sku_id] ?? [];
@@ -600,7 +618,6 @@ export default function CostingPage() {
           };
         }
 
-        // Auto-create a ready-to-cost draft SKU for any saved mother dough without a SKU row yet
         for (const f of loadedFormulas) {
           if (doughIdsWithSkus.has(f.id)) continue;
           const draftId = `draft_dough_${f.id}`;
@@ -622,6 +639,14 @@ export default function CostingPage() {
           };
         }
 
+        const loadedDays: SavedBakeDayOption[] = (daysRes.data ?? []).map(
+          (d) => ({
+            id: d.id,
+            bakeDate: d.bake_date,
+            status: String(d.status ?? 'planned'),
+          })
+        );
+
         setIngredients(loadedIngredients);
         setFormulas(loadedFormulas);
         setSubRecipes(loadedSubRecipes);
@@ -630,6 +655,10 @@ export default function CostingPage() {
         setConfig(nextConfig);
         setIngredientCosts(nextCosts);
         setSkuDrafts(nextSkuDrafts);
+        setSavedBakeDays(loadedDays);
+        if (loadedDays.length > 0) {
+          setSelectedBakeDayId(loadedDays[0].id);
+        }
         setHasUnsaved(false);
       } catch (err) {
         if (!active) return;
@@ -845,6 +874,62 @@ export default function CostingPage() {
     }
   };
 
+  const handleSyncFromBakeDay = async () => {
+    if (!bakeryId || !selectedBakeDayId) return;
+    setSyncingBakeDay(true);
+    setError(null);
+    setSyncMessage(null);
+
+    try {
+      const { data: items, error: itemsErr } = await supabase
+        .from('bake_day_items')
+        .select('sku_id, retail_par, wholesale_qty')
+        .eq('bakery_id', bakeryId)
+        .eq('bake_day_id', selectedBakeDayId);
+
+      if (itemsErr) throw new Error(itemsErr.message);
+
+      const bySku = new Map<
+        string,
+        { retail: number; wholesale: number }
+      >();
+      for (const row of items ?? []) {
+        bySku.set(row.sku_id, {
+          retail: Math.max(0, Math.round(Number(row.retail_par ?? 0))),
+          wholesale: Math.max(0, Math.round(Number(row.wholesale_qty ?? 0))),
+        });
+      }
+
+      setSkuDrafts((prev) => {
+        const next: Record<string, SkuFinancialDraft> = {};
+        for (const item of skuItems) {
+          const current = prev[item.id] ?? DEFAULT_SKU_DRAFT;
+          const synced = bySku.get(item.id);
+          next[item.id] = {
+            ...current,
+            plannedRetailUnits: synced?.retail ?? 0,
+            plannedWholesaleUnits: synced?.wholesale ?? 0,
+          };
+        }
+        writeStoredVolumes(bakeryId, next);
+        return next;
+      });
+
+      const day = savedBakeDays.find((d) => d.id === selectedBakeDayId);
+      setSyncMessage(
+        `Loaded daily volumes from Bake Day ${day?.bakeDate ?? ''}!`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to sync volumes from bake day.'
+      );
+    } finally {
+      setSyncingBakeDay(false);
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     setError(null);
@@ -869,7 +954,7 @@ export default function CostingPage() {
 
       const nowIso = new Date().toISOString();
 
-      // 1. Save bakery_financial_settings (safe update-or-insert)
+      // 1. Save bakery_financial_settings
       const { data: existingSettings, error: settingsCheckErr } = await supabase
         .from('bakery_financial_settings')
         .select('bakery_id')
@@ -904,7 +989,7 @@ export default function CostingPage() {
         if (settingsInsErr) throw new Error(settingsInsErr.message);
       }
 
-      // 2. Save ingredient_costs (safe update-or-insert)
+      // 2. Save ingredient_costs
       const { data: existingCostRows, error: costCheckErr } = await supabase
         .from('ingredient_costs')
         .select('ingredient_id')
@@ -980,7 +1065,7 @@ export default function CostingPage() {
         if (firstUpdErr) throw new Error(firstUpdErr.message);
       }
 
-      // 3. Save skus (insert new draft SKUs, update existing SKU weights)
+      // 3. Save skus
       const draftIdToRealId = new Map<string, string>();
       const updatedSkuItems: EditableSkuItem[] = [];
 
@@ -1033,7 +1118,7 @@ export default function CostingPage() {
         }
       }
 
-      // 4. Save sku_financials (safe update-or-insert)
+      // 4. Save sku_financials
       const { data: existingFinRows, error: finCheckErr } = await supabase
         .from('sku_financials')
         .select('sku_id')
@@ -1245,16 +1330,48 @@ export default function CostingPage() {
 
             {/* Section 2: Daily P&L & Overhead Break-Even */}
             <section className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-lg font-semibold text-amber-400">
-                  2. Daily P&amp;L &amp; Overhead Break-Even
-                </h2>
-                <span className="text-xs text-stone-400">
-                  {pnl.totalUnits.toLocaleString()} total units (
-                  {pnl.retailUnits.toLocaleString()} retail ·{' '}
-                  {pnl.wholesaleUnits.toLocaleString()} wholesale)
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-semibold text-amber-400">
+                    2. Daily P&amp;L &amp; Overhead Break-Even
+                  </h2>
+                  <span className="text-xs text-stone-400">
+                    {pnl.totalUnits.toLocaleString()} total units (
+                    {pnl.retailUnits.toLocaleString()} retail ·{' '}
+                    {pnl.wholesaleUnits.toLocaleString()} wholesale)
+                  </span>
+                </div>
+
+                {savedBakeDays.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={selectedBakeDayId}
+                      onChange={(e) => setSelectedBakeDayId(e.target.value)}
+                      className="rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-xs text-stone-100"
+                    >
+                      {savedBakeDays.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          Bake Day: {d.bakeDate} ({d.status.replace('_', ' ')})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleSyncFromBakeDay}
+                      disabled={syncingBakeDay || !selectedBakeDayId}
+                      className="px-3 py-1.5 rounded-md bg-stone-800 hover:bg-stone-700 disabled:opacity-50 text-xs font-semibold text-amber-300 border border-stone-700 cursor-pointer"
+                    >
+                      {syncingBakeDay ? 'Syncing...' : 'Sync from Bake Day'}
+                    </button>
+                  </div>
+                )}
               </div>
+
+              {syncMessage && (
+                <div className="text-xs text-emerald-400 bg-emerald-950/40 border border-emerald-800/70 rounded-lg px-3 py-2">
+                  {syncMessage}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div className="rounded-lg bg-stone-950 border border-stone-800 p-3.5">

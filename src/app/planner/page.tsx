@@ -21,6 +21,8 @@ import {
   roundTo,
 } from '@/lib/math/types';
 
+type BakeDayStatus = 'planned' | 'in_progress' | 'completed';
+
 interface PlannerSku extends SkuRecord {
   isDraft?: boolean;
 }
@@ -32,12 +34,13 @@ interface SavedBakeDay {
   flourTempF: number;
   tapWaterTempF: number;
   groupBowlsByBranch: boolean;
-  status: string | null;
+  status: BakeDayStatus;
 }
 
 interface BakeDayQtyDraft {
   retailPar: number;
   wholesaleQty: number;
+  actualYieldQty: number | null;
 }
 
 interface ChecklistRecord {
@@ -73,6 +76,17 @@ interface BowlPlan {
     stage: FormulaStage;
     weightG: number;
   }>;
+}
+
+function normalizeStatus(val: string | null | undefined): BakeDayStatus {
+  if (val === 'in_progress' || val === 'completed') return val;
+  return 'planned';
+}
+
+function formatStatusLabel(status: BakeDayStatus): string {
+  if (status === 'in_progress') return 'In Progress';
+  if (status === 'completed') return 'Completed';
+  return 'Planned';
 }
 
 function normalizeStorageZone(zone: string | null | undefined): StorageZone {
@@ -212,6 +226,62 @@ function DecimalInput({
   );
 }
 
+function OptionalIntInput({
+  value,
+  onChange,
+  placeholder = '—',
+}: {
+  value: number | null;
+  onChange: (val: number | null) => void;
+  placeholder?: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState('');
+
+  const displayValue = focused
+    ? draft
+    : value === null
+    ? ''
+    : String(value);
+
+  return (
+    <input
+      type="text"
+      inputMode="numeric"
+      placeholder={placeholder}
+      value={displayValue}
+      onFocus={() => {
+        setFocused(true);
+        setDraft(value === null ? '' : String(value));
+      }}
+      onBlur={() => {
+        setFocused(false);
+        if (draft.trim() === '') {
+          onChange(null);
+          return;
+        }
+        const parsed = parseInt(draft, 10);
+        onChange(Number.isFinite(parsed) ? Math.max(0, parsed) : null);
+      }}
+      onChange={(e) => {
+        const raw = e.target.value;
+        if (raw === '' || /^\d*$/.test(raw)) {
+          setDraft(raw);
+          if (raw === '') {
+            onChange(null);
+          } else {
+            const parsed = parseInt(raw, 10);
+            if (Number.isFinite(parsed)) {
+              onChange(Math.max(0, parsed));
+            }
+          }
+        }
+      }}
+      className="w-full rounded-md bg-stone-950 border border-stone-700 py-1.5 px-2.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+    />
+  );
+}
+
 export default function BakeDayPlannerPage() {
   const supabase = useMemo(() => createClient(), []);
 
@@ -229,6 +299,7 @@ export default function BakeDayPlannerPage() {
   // Active Bake Day state
   const [activeBakeDayId, setActiveBakeDayId] = useState<string | null>(null);
   const [bakeDate, setBakeDate] = useState<string>('');
+  const [bakeDayStatus, setBakeDayStatus] = useState<BakeDayStatus>('planned');
   const [ambientTempF, setAmbientTempF] = useState<number>(72);
   const [flourTempF, setFlourTempF] = useState<number>(70);
   const [tapWaterTempF, setTapWaterTempF] = useState<number>(60);
@@ -272,7 +343,7 @@ export default function BakeDayPlannerPage() {
       const [itemsRes, checkRes] = await Promise.all([
         supabase
           .from('bake_day_items')
-          .select('sku_id, retail_par, wholesale_qty')
+          .select('sku_id, retail_par, wholesale_qty, actual_yield_qty')
           .eq('bakery_id', activeBakeryId)
           .eq('bake_day_id', day.id),
         supabase
@@ -292,6 +363,8 @@ export default function BakeDayPlannerPage() {
         nextQty[row.sku_id] = {
           retailPar: Number(row.retail_par ?? 0),
           wholesaleQty: Number(row.wholesale_qty ?? 0),
+          actualYieldQty:
+            row.actual_yield_qty != null ? Number(row.actual_yield_qty) : null,
         };
       }
 
@@ -312,6 +385,7 @@ export default function BakeDayPlannerPage() {
 
       setActiveBakeDayId(day.id);
       setBakeDate(day.bakeDate);
+      setBakeDayStatus(day.status);
       setAmbientTempF(day.ambientTempF);
       setFlourTempF(day.flourTempF);
       setTapWaterTempF(day.tapWaterTempF);
@@ -602,7 +676,7 @@ export default function BakeDayPlannerPage() {
           flourTempF: Number(d.flour_temp_f ?? 70),
           tapWaterTempF: Number(d.tap_water_temp_f ?? 60),
           groupBowlsByBranch: Boolean(d.group_bowls_by_branch),
-          status: d.status ?? null,
+          status: normalizeStatus(d.status),
         }));
 
         setIngredients(loadedIngredients);
@@ -670,6 +744,8 @@ export default function BakeDayPlannerPage() {
 
     let totalRetailUnits = 0;
     let totalWholesaleUnits = 0;
+    let totalActualUnits = 0;
+    let hasAnyActuals = false;
 
     const masterPullMap = new Map<
       string,
@@ -721,10 +797,20 @@ export default function BakeDayPlannerPage() {
     };
 
     for (const sku of skus) {
-      const q = qtyBySkuId[sku.id] ?? { retailPar: 0, wholesaleQty: 0 };
+      const q = qtyBySkuId[sku.id] ?? {
+        retailPar: 0,
+        wholesaleQty: 0,
+        actualYieldQty: null,
+      };
       const retail = Math.max(0, Math.round(q.retailPar));
       const wholesale = Math.max(0, Math.round(q.wholesaleQty));
       const units = retail + wholesale;
+
+      if (q.actualYieldQty !== null) {
+        hasAnyActuals = true;
+        totalActualUnits += Math.max(0, Math.round(q.actualYieldQty));
+      }
+
       if (units <= 0) continue;
 
       const motherDough = formulasById[sku.motherDoughId];
@@ -922,6 +1008,8 @@ export default function BakeDayPlannerPage() {
       totalRetailUnits,
       totalWholesaleUnits,
       totalUnits: totalRetailUnits + totalWholesaleUnits,
+      totalActualUnits,
+      hasAnyActuals,
       totalDoughWeightG: roundTo(totalDoughWeightG, 1),
       totalBowls,
       bowlPlans,
@@ -947,6 +1035,7 @@ export default function BakeDayPlannerPage() {
   const handleStartNewBakeDay = () => {
     setActiveBakeDayId(null);
     setBakeDate(new Date().toISOString().slice(0, 10));
+    setBakeDayStatus('planned');
     setQtyBySkuId({});
     setChecklists({});
     setHasUnsaved(false);
@@ -968,7 +1057,11 @@ export default function BakeDayPlannerPage() {
     setQtyBySkuId((prev) => ({
       ...prev,
       [skuId]: {
-        ...(prev[skuId] ?? { retailPar: 0, wholesaleQty: 0 }),
+        ...(prev[skuId] ?? {
+          retailPar: 0,
+          wholesaleQty: 0,
+          actualYieldQty: null,
+        }),
         ...patch,
       },
     }));
@@ -991,8 +1084,14 @@ export default function BakeDayPlannerPage() {
       const nextSkus: PlannerSku[] = [];
 
       for (const sku of skus) {
-        const q = qtyBySkuId[sku.id] ?? { retailPar: 0, wholesaleQty: 0 };
-        const hasUnits = q.retailPar + q.wholesaleQty > 0;
+        const q = qtyBySkuId[sku.id] ?? {
+          retailPar: 0,
+          wholesaleQty: 0,
+          actualYieldQty: null,
+        };
+        const hasUnits =
+          q.retailPar + q.wholesaleQty > 0 ||
+          (q.actualYieldQty !== null && q.actualYieldQty > 0);
 
         if (sku.isDraft && hasUnits) {
           const { data: insertedSku, error: skuInsErr } = await supabase
@@ -1033,23 +1132,19 @@ export default function BakeDayPlannerPage() {
         flour_temp_f: flourTempF,
         tap_water_temp_f: tapWaterTempF,
         group_bowls_by_branch: groupBowlsByBranch,
+        status: bakeDayStatus,
       };
 
-      let savedStatus: string | null = null;
-
       if (savedDayId) {
-        const { data: updDay, error: updErr } = await supabase
+        const { error: updErr } = await supabase
           .from('bake_days')
           .update(dayPayload)
           .eq('id', savedDayId)
-          .eq('bakery_id', bakeryId)
-          .select('id, status')
-          .single();
+          .eq('bakery_id', bakeryId);
 
-        if (updErr || !updDay) {
-          throw new Error(updErr?.message || 'Failed to update bake day.');
+        if (updErr) {
+          throw new Error(updErr.message || 'Failed to update bake day.');
         }
-        savedStatus = updDay.status ?? null;
       } else {
         const { data: insDay, error: insErr } = await supabase
           .from('bake_days')
@@ -1057,14 +1152,13 @@ export default function BakeDayPlannerPage() {
             bakery_id: bakeryId,
             ...dayPayload,
           })
-          .select('id, status')
+          .select('id')
           .single();
 
         if (insErr || !insDay) {
           throw new Error(insErr?.message || 'Failed to save new bake day.');
         }
         savedDayId = insDay.id;
-        savedStatus = insDay.status ?? null;
       }
 
       // 3. Replace `bake_day_items` for this bake day
@@ -1083,21 +1177,35 @@ export default function BakeDayPlannerPage() {
         sku_id: string;
         retail_par: number;
         wholesale_qty: number;
+        actual_yield_qty: number | null;
       }> = [];
 
       for (const [oldSkuId, q] of Object.entries(qtyBySkuId)) {
         const realSkuId = draftIdToRealId.get(oldSkuId) ?? oldSkuId;
         const retail = Math.max(0, Math.round(q.retailPar));
         const wholesale = Math.max(0, Math.round(q.wholesaleQty));
-        remappedQty[realSkuId] = { retailPar: retail, wholesaleQty: wholesale };
+        const actual =
+          q.actualYieldQty !== null
+            ? Math.max(0, Math.round(q.actualYieldQty))
+            : null;
 
-        if (retail + wholesale > 0 && !realSkuId.startsWith('draft_sku_')) {
+        remappedQty[realSkuId] = {
+          retailPar: retail,
+          wholesaleQty: wholesale,
+          actualYieldQty: actual,
+        };
+
+        if (
+          (retail + wholesale > 0 || actual !== null) &&
+          !realSkuId.startsWith('draft_sku_')
+        ) {
           itemRows.push({
             bakery_id: bakeryId,
             bake_day_id: savedDayId!,
             sku_id: realSkuId,
             retail_par: retail,
             wholesale_qty: wholesale,
+            actual_yield_qty: actual,
           });
         }
       }
@@ -1116,7 +1224,7 @@ export default function BakeDayPlannerPage() {
         flourTempF,
         tapWaterTempF,
         groupBowlsByBranch,
-        status: savedStatus,
+        status: bakeDayStatus,
       };
 
       setBakeDate(effectiveBakeDate);
@@ -1132,7 +1240,9 @@ export default function BakeDayPlannerPage() {
       });
       setHasUnsaved(false);
       setStatusMsg(
-        `Bake Day (${effectiveBakeDate}) saved! Live bowl checkboxes are now synced.`
+        `Bake Day (${effectiveBakeDate} · ${formatStatusLabel(
+          bakeDayStatus
+        )}) saved! Live bowl checkboxes and actuals are synced.`
       );
     } catch (err) {
       setError(
@@ -1232,7 +1342,7 @@ export default function BakeDayPlannerPage() {
               BenchOS · Bake Day Planner
             </h1>
             <p className="text-sm text-stone-400">
-              Schedule retail &amp; wholesale runs, calculate DDT mix water temps, and check off bowls live.
+              Schedule retail &amp; wholesale runs, log post-bake actual yields, and check off bowls live.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1309,8 +1419,7 @@ export default function BakeDayPlannerPage() {
                       <option value="">-- New Unsaved Bake Day --</option>
                       {savedBakeDays.map((d) => (
                         <option key={d.id} value={d.id}>
-                          {d.bakeDate}
-                          {d.status ? ` (${d.status})` : ''}
+                          {d.bakeDate} ({formatStatusLabel(d.status)})
                         </option>
                       ))}
                     </select>
@@ -1329,6 +1438,24 @@ export default function BakeDayPlannerPage() {
                       }}
                       className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
                     />
+                  </div>
+
+                  <div className="w-40">
+                    <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
+                      Status
+                    </label>
+                    <select
+                      value={bakeDayStatus}
+                      onChange={(e) => {
+                        setBakeDayStatus(normalizeStatus(e.target.value));
+                        setHasUnsaved(true);
+                      }}
+                      className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                    >
+                      <option value="planned">Planned</option>
+                      <option value="in_progress">In Progress</option>
+                      <option value="completed">Completed</option>
+                    </select>
                   </div>
                 </div>
 
@@ -1446,19 +1573,29 @@ export default function BakeDayPlannerPage() {
               )}
             </section>
 
-            {/* Section 2: Production Quantities Matrix */}
+            {/* Section 2: Production Quantities & Actual Yield Matrix */}
             <section className="print:hidden bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-lg font-semibold text-stone-100">
-                  1. Production Schedule (Retail Par + Wholesale)
+                  1. Production Schedule &amp; Post-Bake Actuals
                 </h2>
                 <span className="text-xs text-stone-400">
-                  {plan.totalUnits.toLocaleString()} units ({plan.totalRetailUnits}{' '}
-                  retail · {plan.totalWholesaleUnits} wholesale) ·{' '}
+                  Planned: {plan.totalUnits.toLocaleString()} ({plan.totalRetailUnits}{' '}
+                  R · {plan.totalWholesaleUnits} WS)
+                  {plan.hasAnyActuals && (
+                    <>
+                      {' '}
+                      · Actual:{' '}
+                      <span className="text-emerald-300 font-semibold">
+                        {plan.totalActualUnits.toLocaleString()}
+                      </span>
+                    </>
+                  )}{' '}
+                  ·{' '}
                   <span className="text-amber-300 font-semibold">
                     {formatWeight(plan.totalDoughWeightG)} dough
                   </span>{' '}
-                  across {plan.totalBowls} bowl{plan.totalBowls === 1 ? '' : 's'}
+                  ({plan.totalBowls} bowl{plan.totalBowls === 1 ? '' : 's'})
                 </span>
               </div>
 
@@ -1473,11 +1610,12 @@ export default function BakeDayPlannerPage() {
                       <tr>
                         <th className="py-2 pr-3">SKU</th>
                         <th className="py-2 px-3">Mother Dough</th>
-                        <th className="py-2 px-3 text-right">Raw Wt</th>
-                        <th className="py-2 px-3 w-32">Retail Par</th>
-                        <th className="py-2 px-3 w-32">Wholesale</th>
-                        <th className="py-2 px-3 text-right">Total Units</th>
-                        <th className="py-2 pl-3 text-right">Base Dough</th>
+                        <th className="py-2 px-2 w-24">Retail Par</th>
+                        <th className="py-2 px-2 w-24">Wholesale</th>
+                        <th className="py-2 px-2 text-right">Planned</th>
+                        <th className="py-2 px-2 w-24">Actual Yield</th>
+                        <th className="py-2 px-2 text-right">Variance</th>
+                        <th className="py-2 pl-2 text-right">Base Dough</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-stone-800">
@@ -1485,11 +1623,16 @@ export default function BakeDayPlannerPage() {
                         const q = qtyBySkuId[sku.id] ?? {
                           retailPar: 0,
                           wholesaleQty: 0,
+                          actualYieldQty: null,
                         };
-                        const units = q.retailPar + q.wholesaleQty;
+                        const planned = q.retailPar + q.wholesaleQty;
+                        const variance =
+                          q.actualYieldQty !== null
+                            ? q.actualYieldQty - planned
+                            : null;
                         const doughG =
-                          units > 0
-                            ? calculateSkuDoughRequirement(sku, units)
+                          planned > 0
+                            ? calculateSkuDoughRequirement(sku, planned)
                                 .baseDoughRequiredG
                             : 0;
                         const md = formulasById[sku.motherDoughId];
@@ -1507,10 +1650,7 @@ export default function BakeDayPlannerPage() {
                             <td className="py-2.5 px-3 text-xs text-stone-400">
                               {md?.nameEn ?? '—'}
                             </td>
-                            <td className="py-2.5 px-3 text-right font-mono text-xs text-stone-400">
-                              {sku.unitRawWeightG}g
-                            </td>
-                            <td className="py-2.5 px-3">
+                            <td className="py-2.5 px-2">
                               <DecimalInput
                                 integerOnly
                                 value={q.retailPar}
@@ -1519,7 +1659,7 @@ export default function BakeDayPlannerPage() {
                                 }
                               />
                             </td>
-                            <td className="py-2.5 px-3">
+                            <td className="py-2.5 px-2">
                               <DecimalInput
                                 integerOnly
                                 value={q.wholesaleQty}
@@ -1528,10 +1668,35 @@ export default function BakeDayPlannerPage() {
                                 }
                               />
                             </td>
-                            <td className="py-2.5 px-3 text-right font-mono font-semibold text-stone-100">
-                              {units > 0 ? units : '—'}
+                            <td className="py-2.5 px-2 text-right font-mono font-semibold text-stone-100">
+                              {planned > 0 ? planned : '—'}
                             </td>
-                            <td className="py-2.5 pl-3 text-right font-mono text-amber-300">
+                            <td className="py-2.5 px-2">
+                              <OptionalIntInput
+                                value={q.actualYieldQty}
+                                onChange={(v) =>
+                                  handleUpdateQty(sku.id, { actualYieldQty: v })
+                                }
+                              />
+                            </td>
+                            <td
+                              className={`py-2.5 px-2 text-right font-mono text-xs font-semibold ${
+                                variance === null
+                                  ? 'text-stone-500'
+                                  : variance < 0
+                                  ? 'text-red-400'
+                                  : variance > 0
+                                  ? 'text-emerald-400'
+                                  : 'text-stone-300'
+                              }`}
+                            >
+                              {variance === null
+                                ? '—'
+                                : variance > 0
+                                ? `+${variance}`
+                                : String(variance)}
+                            </td>
+                            <td className="py-2.5 pl-2 text-right font-mono text-amber-300">
                               {doughG > 0 ? formatWeight(doughG) : '—'}
                             </td>
                           </tr>
@@ -1546,7 +1711,7 @@ export default function BakeDayPlannerPage() {
             {/* Print Header */}
             <div className="hidden print:block border-b-2 border-black pb-3 mb-4">
               <h1 className="text-2xl font-black">
-                BenchOS Bake Day Plan · {bakeDate}
+                BenchOS Bake Day Plan · {bakeDate} ({formatStatusLabel(bakeDayStatus)})
               </h1>
               <div className="text-xs mt-1">
                 {plan.totalUnits} units ({plan.totalRetailUnits} retail /{' '}

@@ -9,6 +9,8 @@ const NAV_ITEMS = [
   { href: '/sub-recipes', label: 'Sub-Recipes' },
   { href: '/costing', label: 'Costing & Margins' },
   { href: '/labels', label: 'Labels & Bench' },
+  { href: '/operations', label: 'Operations' },
+  { href: '/settings', label: 'Settings' },
 ];
 
 export default function TopNav() {
