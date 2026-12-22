@@ -85,6 +85,14 @@ const DEFAULT_SKU_DRAFT: SkuFinancialDraft = {
   plannedWholesaleUnits: 0,
 };
 
+async function hashPin(pin: string, bakeryId: string): Promise<string> {
+  const data = new TextEncoder().encode(`${bakeryId}:${pin}`);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
 function normalizeStorageZone(zone: string | null | undefined): StorageZone {
   if (
     zone === 'dry_flours' ||
@@ -287,6 +295,13 @@ export default function CostingPage() {
     {}
   );
 
+  // Manager PIN Lock state
+  const [managerPinHash, setManagerPinHash] = useState<string | null>(null);
+  const [isPinUnlocked, setIsPinUnlocked] = useState<boolean>(true);
+  const [pinInput, setPinInput] = useState<string>('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [verifyingPin, setVerifyingPin] = useState<boolean>(false);
+
   // Saved Bake Days Sync
   const [savedBakeDays, setSavedBakeDays] = useState<SavedBakeDayOption[]>([]);
   const [selectedBakeDayId, setSelectedBakeDayId] = useState<string>('');
@@ -355,7 +370,7 @@ export default function CostingPage() {
           supabase
             .from('bakery_financial_settings')
             .select(
-              'bakery_id, daily_fixed_overhead, default_baker_hourly_wage, payroll_burden_pct, wholesale_tier_discount_pct'
+              'bakery_id, daily_fixed_overhead, default_baker_hourly_wage, payroll_burden_pct, wholesale_tier_discount_pct, manager_pin_hash'
             )
             .eq('bakery_id', activeBakeryId)
             .maybeSingle(),
@@ -419,6 +434,24 @@ export default function CostingPage() {
 
         if (firstErr) {
           throw new Error(firstErr.message);
+        }
+
+        // Check Manager PIN lock state
+        const storedPinHash = settingsRes.data?.manager_pin_hash ?? null;
+        setManagerPinHash(storedPinHash);
+        if (storedPinHash) {
+          let unlockedInSession = false;
+          try {
+            unlockedInSession =
+              window.sessionStorage.getItem(
+                `benchos_pin_unlocked_${activeBakeryId}`
+              ) === storedPinHash;
+          } catch {
+            unlockedInSession = false;
+          }
+          setIsPinUnlocked(unlockedInSession);
+        } else {
+          setIsPinUnlocked(true);
         }
 
         const loadedIngredients: IngredientRecord[] = (ingRes.data ?? []).map(
@@ -675,6 +708,50 @@ export default function CostingPage() {
       active = false;
     };
   }, [supabase]);
+
+  const handleUnlockPin = async () => {
+    if (!bakeryId || !managerPinHash) return;
+    if (pinInput.length !== 4) {
+      setPinError('Enter your 4-digit Manager PIN.');
+      return;
+    }
+
+    setVerifyingPin(true);
+    setPinError(null);
+    try {
+      const candidateHash = await hashPin(pinInput, bakeryId);
+      if (candidateHash === managerPinHash) {
+        try {
+          window.sessionStorage.setItem(
+            `benchos_pin_unlocked_${bakeryId}`,
+            managerPinHash
+          );
+        } catch {
+          // Ignore storage errors
+        }
+        setIsPinUnlocked(true);
+        setPinInput('');
+      } else {
+        setPinError('Incorrect PIN. Try again.');
+        setPinInput('');
+      }
+    } finally {
+      setVerifyingPin(false);
+    }
+  };
+
+  const handleLockPage = () => {
+    if (bakeryId) {
+      try {
+        window.sessionStorage.removeItem(`benchos_pin_unlocked_${bakeryId}`);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    setPinInput('');
+    setPinError(null);
+    setIsPinUnlocked(false);
+  };
 
   const ingredientsById = useMemo(() => {
     const map: Record<string, IngredientRecord> = {};
@@ -1218,6 +1295,65 @@ export default function CostingPage() {
 
   const breakEvenBarPct = Math.max(0, Math.min(100, pnl.overheadBreakEvenPct));
 
+  // Manager PIN Lock Screen
+  if (!loading && managerPinHash && !isPinUnlocked) {
+    return (
+      <main className="min-h-screen bg-stone-950 text-stone-100 p-4 md:p-8 flex items-center justify-center">
+        <div className="w-full max-w-sm bg-stone-900 border border-stone-800 rounded-2xl p-6 space-y-5 shadow-xl">
+          <div className="text-center space-y-1">
+            <div className="text-3xl">🔒</div>
+            <h1 className="text-xl font-bold text-amber-400">
+              Manager PIN Required
+            </h1>
+            <p className="text-xs text-stone-400">
+              Enter your 4-digit PIN to view wages, margins, and Daily P&amp;L.
+            </p>
+          </div>
+
+          {pinError && (
+            <div className="p-2.5 rounded-lg bg-red-950/60 border border-red-800 text-red-200 text-xs text-center">
+              {pinError}
+            </div>
+          )}
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleUnlockPin();
+            }}
+            className="space-y-4"
+          >
+            <input
+              type="password"
+              inputMode="numeric"
+              autoFocus
+              maxLength={4}
+              placeholder="••••"
+              value={pinInput}
+              onChange={(e) => {
+                const digits = e.target.value.replace(/\D/g, '').slice(0, 4);
+                setPinInput(digits);
+                setPinError(null);
+              }}
+              className="w-full rounded-lg bg-stone-950 border border-stone-700 px-3 py-3 text-2xl tracking-[0.6em] text-center font-mono text-stone-100 focus:outline-none focus:border-amber-500"
+            />
+            <button
+              type="submit"
+              disabled={verifyingPin || pinInput.length !== 4}
+              className="w-full py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 transition cursor-pointer"
+            >
+              {verifyingPin ? 'Checking...' : 'Unlock Costing & Margins'}
+            </button>
+          </form>
+
+          <p className="text-[11px] text-stone-500 text-center">
+            Manage or reset your PIN anytime in Settings → Manager PIN.
+          </p>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <main className="min-h-screen bg-stone-950 text-stone-100 p-4 md:p-8">
       <div className="max-w-6xl mx-auto space-y-6">
@@ -1237,6 +1373,15 @@ export default function CostingPage() {
             )}
             {hasUnsaved && (
               <span className="text-xs text-amber-300">Unsaved changes</span>
+            )}
+            {managerPinHash && (
+              <button
+                type="button"
+                onClick={handleLockPage}
+                className="px-3 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-xs font-medium text-stone-200 transition cursor-pointer"
+              >
+                🔒 Lock
+              </button>
             )}
             <button
               type="button"

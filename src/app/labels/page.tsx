@@ -108,44 +108,6 @@ function formatStageLabel(stage: string): string {
   return 'Base Mix';
 }
 
-function readStoredMeta(bakeryId: string): LabelBakeryMeta {
-  if (typeof window === 'undefined') return DEFAULT_BAKERY_META;
-  try {
-    const raw = window.localStorage.getItem(`benchos_label_meta_${bakeryId}`);
-    if (!raw) return DEFAULT_BAKERY_META;
-    const parsed = JSON.parse(raw);
-    return {
-      bakeryName:
-        typeof parsed.bakeryName === 'string'
-          ? parsed.bakeryName
-          : DEFAULT_BAKERY_META.bakeryName,
-      businessAddress:
-        typeof parsed.businessAddress === 'string'
-          ? parsed.businessAddress
-          : '',
-      showCottageDisclaimer: Boolean(parsed.showCottageDisclaimer),
-      cottageFoodDisclaimer:
-        typeof parsed.cottageFoodDisclaimer === 'string'
-          ? parsed.cottageFoodDisclaimer
-          : DEFAULT_BAKERY_META.cottageFoodDisclaimer,
-    };
-  } catch {
-    return DEFAULT_BAKERY_META;
-  }
-}
-
-function writeStoredMeta(bakeryId: string, meta: LabelBakeryMeta) {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(
-      `benchos_label_meta_${bakeryId}`,
-      JSON.stringify(meta)
-    );
-  } catch {
-    // Ignore storage errors
-  }
-}
-
 function DecimalInput({
   value,
   onChange,
@@ -217,6 +179,8 @@ export default function LabelsAndBenchPage() {
   const [selectedSkuId, setSelectedSkuId] = useState<string>('');
   const [bakeryMeta, setBakeryMeta] =
     useState<LabelBakeryMeta>(DEFAULT_BAKERY_META);
+  const [savingMeta, setSavingMeta] = useState(false);
+  const [metaSaveMsg, setMetaSaveMsg] = useState<string | null>(null);
   const [adjustWaterForBakeLoss, setAdjustWaterForBakeLoss] = useState(true);
 
   // Per-session overrides for quick label/bench previews
@@ -267,9 +231,9 @@ export default function LabelsAndBenchPage() {
 
         const activeBakeryId = String(resolvedBakeryId);
         setBakeryId(activeBakeryId);
-        setBakeryMeta(readStoredMeta(activeBakeryId));
 
         const [
+          bakeryRes,
           ingRes,
           doughRes,
           skusRes,
@@ -277,6 +241,13 @@ export default function LabelsAndBenchPage() {
           subRes,
           subLinesRes,
         ] = await Promise.all([
+          supabase
+            .from('bakeries')
+            .select(
+              'name, business_address, show_cottage_disclaimer, cottage_food_disclaimer'
+            )
+            .eq('id', activeBakeryId)
+            .maybeSingle(),
           supabase
             .from('ingredients')
             .select(
@@ -320,6 +291,7 @@ export default function LabelsAndBenchPage() {
         if (!active) return;
 
         const firstErr =
+          bakeryRes.error ||
           ingRes.error ||
           doughRes.error ||
           skusRes.error ||
@@ -328,6 +300,19 @@ export default function LabelsAndBenchPage() {
           subLinesRes.error;
 
         if (firstErr) throw new Error(firstErr.message);
+
+        if (bakeryRes.data) {
+          setBakeryMeta({
+            bakeryName: bakeryRes.data.name ?? DEFAULT_BAKERY_META.bakeryName,
+            businessAddress: bakeryRes.data.business_address ?? '',
+            showCottageDisclaimer: Boolean(
+              bakeryRes.data.show_cottage_disclaimer
+            ),
+            cottageFoodDisclaimer:
+              bakeryRes.data.cottage_food_disclaimer ??
+              DEFAULT_BAKERY_META.cottageFoodDisclaimer,
+          });
+        }
 
         const loadedIngredients: IngredientRecord[] = (ingRes.data ?? []).map(
           (row) => {
@@ -409,7 +394,6 @@ export default function LabelsAndBenchPage() {
           };
         });
 
-        // Sub-recipes
         const subLinesBySubId = new Map<string, SubRecipeLineRecord[]>();
         for (const row of subLinesRes.data ?? []) {
           const list = subLinesBySubId.get(row.sub_recipe_id) ?? [];
@@ -431,7 +415,6 @@ export default function LabelsAndBenchPage() {
           })
         );
 
-        // SKU additions
         const additionsBySku = new Map<string, SkuAdditionRecord[]>();
         for (const row of addRes.data ?? []) {
           const list = additionsBySku.get(row.sku_id) ?? [];
@@ -469,7 +452,6 @@ export default function LabelsAndBenchPage() {
           additions: additionsBySku.get(s.id) ?? [],
         }));
 
-        // Fallback virtual SKU for any mother dough without a saved SKU yet
         for (const f of loadedFormulas) {
           if (doughIdsWithSku.has(f.id)) continue;
           loadedSkus.push({
@@ -706,11 +688,40 @@ export default function LabelsAndBenchPage() {
   ]);
 
   const updateBakeryMeta = (patch: Partial<LabelBakeryMeta>) => {
-    setBakeryMeta((prev) => {
-      const next = { ...prev, ...patch };
-      if (bakeryId) writeStoredMeta(bakeryId, next);
-      return next;
-    });
+    setBakeryMeta((prev) => ({ ...prev, ...patch }));
+    setMetaSaveMsg(null);
+  };
+
+  const handleSaveBakeryMeta = async () => {
+    if (!bakeryId) return;
+    setSavingMeta(true);
+    setMetaSaveMsg(null);
+    setError(null);
+
+    try {
+      const { error: updErr } = await supabase
+        .from('bakeries')
+        .update({
+          name: bakeryMeta.bakeryName.trim() || 'My Bakery',
+          business_address: bakeryMeta.businessAddress.trim() || null,
+          show_cottage_disclaimer: bakeryMeta.showCottageDisclaimer,
+          cottage_food_disclaimer:
+            bakeryMeta.cottageFoodDisclaimer?.trim() || null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', bakeryId);
+
+      if (updErr) throw new Error(updErr.message);
+      setMetaSaveMsg('Synced to Bakery Profile!');
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to save bakery label metadata.'
+      );
+    } finally {
+      setSavingMeta(false);
+    }
   };
 
   const handleCopyThermal = async () => {
@@ -1053,9 +1064,25 @@ export default function LabelsAndBenchPage() {
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 {/* Screen-only Label Metadata Form */}
                 <section className="print:hidden lg:col-span-5 bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
-                  <h2 className="text-base font-semibold text-stone-100">
-                    Label Business Header &amp; Footer
-                  </h2>
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-base font-semibold text-stone-100">
+                      Label Business Header &amp; Footer
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={handleSaveBakeryMeta}
+                      disabled={savingMeta}
+                      className="px-2.5 py-1 rounded bg-stone-800 hover:bg-stone-700 disabled:opacity-50 text-xs font-medium text-amber-300 border border-stone-700 cursor-pointer"
+                    >
+                      {savingMeta ? 'Saving...' : 'Save to Profile'}
+                    </button>
+                  </div>
+
+                  {metaSaveMsg && (
+                    <div className="text-xs text-emerald-400">
+                      {metaSaveMsg}
+                    </div>
+                  )}
 
                   <div>
                     <label className="block text-xs text-stone-400 mb-1">
