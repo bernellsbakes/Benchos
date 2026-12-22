@@ -8,6 +8,8 @@ import {
   normalizeCostPerKg,
 } from '@/lib/math/costing';
 import {
+  AdditionCalcMode,
+  AdditionStage,
   CostInputMode,
   FormulaStage,
   IngredientCostRecord,
@@ -15,9 +17,12 @@ import {
   KG_PER_50LB_BAG,
   MotherDoughLineRecord,
   MotherDoughRecord,
+  SkuAdditionRecord,
   SkuFinancialRecord,
   SkuRecord,
   StorageZone,
+  SubRecipeLineRecord,
+  SubRecipeRecord,
   roundTo,
 } from '@/lib/math/types';
 
@@ -96,8 +101,24 @@ function normalizeStage(stage: string | null | undefined): FormulaStage {
   return 'base_mix';
 }
 
+function normalizeDoughType(
+  val: string | null | undefined
+): MotherDoughRecord['doughType'] {
+  if (val === 'laminated' || val === 'enriched') return val;
+  return 'lean_bread';
+}
+
 function normalizeCostMode(mode: string | null | undefined): CostInputMode {
   return mode === 'per_50lb_bag' ? 'per_50lb_bag' : 'per_kg';
+}
+
+function normalizeCalcMode(val: string | null | undefined): AdditionCalcMode {
+  return val === 'pct_of_base_dough' ? 'pct_of_base_dough' : 'fixed_g_per_unit';
+}
+
+function normalizeAdditionStage(val: string | null | undefined): AdditionStage {
+  if (val === 'filling' || val === 'topping') return val;
+  return 'fold_in';
 }
 
 function formatMoney(value: number, decimals = 2): string {
@@ -247,6 +268,10 @@ export default function CostingPage() {
   const [bakeryId, setBakeryId] = useState<string | null>(null);
   const [ingredients, setIngredients] = useState<IngredientRecord[]>([]);
   const [formulas, setFormulas] = useState<MotherDoughRecord[]>([]);
+  const [subRecipes, setSubRecipes] = useState<SubRecipeRecord[]>([]);
+  const [additionsBySkuId, setAdditionsBySkuId] = useState<
+    Record<string, SkuAdditionRecord[]>
+  >({});
   const [skuItems, setSkuItems] = useState<EditableSkuItem[]>([]);
   const [config, setConfig] = useState<BakeryFinancialConfig>(DEFAULT_CONFIG);
   const [ingredientCosts, setIngredientCosts] = useState<
@@ -296,6 +321,9 @@ export default function CostingPage() {
           costsRes,
           skusRes,
           skuFinRes,
+          addRes,
+          subRes,
+          subLinesRes,
         ] = await Promise.all([
           supabase
             .from('ingredients')
@@ -306,7 +334,9 @@ export default function CostingPage() {
             .order('name_en', { ascending: true }),
           supabase
             .from('mother_doughs')
-            .select('id, name_en, target_ddt_f')
+            .select(
+              'id, name_en, dough_type, target_ddt_f, uses_levain, levain_hydration_pct, levain_seed_pct, levain_scrape_buffer_pct, round_up_whole_patons, paton_dough_weight_g, paton_butter_weight_g, trim_scrap_pct'
+            )
             .eq('bakery_id', activeBakeryId)
             .order('name_en', { ascending: true }),
           supabase
@@ -335,6 +365,23 @@ export default function CostingPage() {
               'sku_id, retail_price, wholesale_price, packaging_cost_per_unit, hands_on_labor_mins_per_batch, labor_batch_basis_units'
             )
             .eq('bakery_id', activeBakeryId),
+          supabase
+            .from('sku_additions')
+            .select(
+              'id, sku_id, ingredient_id, sub_recipe_id, calc_mode, amount, stage, prep_offset_days, sort_order'
+            )
+            .eq('bakery_id', activeBakeryId)
+            .order('sort_order', { ascending: true }),
+          supabase
+            .from('sub_recipes')
+            .select('id, name_en, name_es, prep_offset_days, yield_weight_g')
+            .eq('bakery_id', activeBakeryId)
+            .order('name_en', { ascending: true }),
+          supabase
+            .from('sub_recipe_lines')
+            .select('sub_recipe_id, ingredient_id, weight_g, sort_order')
+            .eq('bakery_id', activeBakeryId)
+            .order('sort_order', { ascending: true }),
         ]);
 
         if (!active) return;
@@ -345,7 +392,10 @@ export default function CostingPage() {
           settingsRes.error ||
           costsRes.error ||
           skusRes.error ||
-          skuFinRes.error;
+          skuFinRes.error ||
+          addRes.error ||
+          subRes.error ||
+          subLinesRes.error;
 
         if (firstErr) {
           throw new Error(firstErr.message);
@@ -400,23 +450,69 @@ export default function CostingPage() {
 
         const loadedFormulas: MotherDoughRecord[] = doughs.map((d) => {
           const lines = linesByDough.get(d.id) ?? [];
-          const hasLevainLine = lines.some((l) => l.stage === 'levain');
           return {
             id: d.id,
             nameEn: d.name_en,
-            doughType: 'lean_bread',
+            doughType: normalizeDoughType(d.dough_type),
             targetDdtF: Number(d.target_ddt_f ?? 76),
-            usesLevain: hasLevainLine,
-            levainHydrationPct: 100,
-            levainSeedPct: 20,
-            levainScrapeBufferPct: 10,
-            roundUpWholePatons: false,
-            patonDoughWeightG: null,
-            patonButterWeightG: null,
-            trimScrapPct: 0,
+            usesLevain:
+              d.uses_levain != null
+                ? Boolean(d.uses_levain)
+                : lines.some((l) => l.stage === 'levain'),
+            levainHydrationPct: Number(d.levain_hydration_pct ?? 100),
+            levainSeedPct: Number(d.levain_seed_pct ?? 20),
+            levainScrapeBufferPct: Number(d.levain_scrape_buffer_pct ?? 10),
+            roundUpWholePatons: Boolean(d.round_up_whole_patons),
+            patonDoughWeightG:
+              d.paton_dough_weight_g != null
+                ? Number(d.paton_dough_weight_g)
+                : null,
+            patonButterWeightG:
+              d.paton_butter_weight_g != null
+                ? Number(d.paton_butter_weight_g)
+                : null,
+            trimScrapPct: Number(d.trim_scrap_pct ?? 0),
             lines,
           };
         });
+
+        // Sub-recipes & lines
+        const subLinesBySub = new Map<string, SubRecipeLineRecord[]>();
+        for (const row of subLinesRes.data ?? []) {
+          const list = subLinesBySub.get(row.sub_recipe_id) ?? [];
+          list.push({
+            ingredientId: row.ingredient_id,
+            weightG: Number(row.weight_g ?? 0),
+          });
+          subLinesBySub.set(row.sub_recipe_id, list);
+        }
+
+        const loadedSubRecipes: SubRecipeRecord[] = (subRes.data ?? []).map(
+          (s) => ({
+            id: s.id,
+            nameEn: s.name_en,
+            nameEs: s.name_es ?? null,
+            prepOffsetDays: Math.abs(Number(s.prep_offset_days ?? 0)),
+            yieldWeightG: Number(s.yield_weight_g ?? 0),
+            lines: subLinesBySub.get(s.id) ?? [],
+          })
+        );
+
+        // SKU additions
+        const loadedAdditionsBySku: Record<string, SkuAdditionRecord[]> = {};
+        for (const row of addRes.data ?? []) {
+          const list = loadedAdditionsBySku[row.sku_id] ?? [];
+          list.push({
+            id: row.id,
+            ingredientId: row.ingredient_id ?? null,
+            subRecipeId: row.sub_recipe_id ?? null,
+            calcMode: normalizeCalcMode(row.calc_mode),
+            amount: Number(row.amount ?? 0),
+            stage: normalizeAdditionStage(row.stage),
+            prepOffsetDays: Math.abs(Number(row.prep_offset_days ?? 0)),
+          });
+          loadedAdditionsBySku[row.sku_id] = list;
+        }
 
         const nextConfig: BakeryFinancialConfig = settingsRes.data
           ? {
@@ -504,7 +600,7 @@ export default function CostingPage() {
           };
         }
 
-        // Auto-create a ready-to-cost draft SKU for any saved mother dough that has no SKU row yet
+        // Auto-create a ready-to-cost draft SKU for any saved mother dough without a SKU row yet
         for (const f of loadedFormulas) {
           if (doughIdsWithSkus.has(f.id)) continue;
           const draftId = `draft_dough_${f.id}`;
@@ -528,6 +624,8 @@ export default function CostingPage() {
 
         setIngredients(loadedIngredients);
         setFormulas(loadedFormulas);
+        setSubRecipes(loadedSubRecipes);
+        setAdditionsBySkuId(loadedAdditionsBySku);
         setSkuItems(nextSkuItems);
         setConfig(nextConfig);
         setIngredientCosts(nextCosts);
@@ -565,6 +663,14 @@ export default function CostingPage() {
     return map;
   }, [formulas]);
 
+  const subRecipesById = useMemo(() => {
+    const map: Record<string, SubRecipeRecord> = {};
+    for (const s of subRecipes) {
+      map[s.id] = s;
+    }
+    return map;
+  }, [subRecipes]);
+
   const usedIngredientIds = useMemo(() => {
     const set = new Set<string>();
     for (const f of formulas) {
@@ -572,8 +678,18 @@ export default function CostingPage() {
         set.add(line.ingredientId);
       }
     }
+    for (const sub of subRecipes) {
+      for (const line of sub.lines) {
+        set.add(line.ingredientId);
+      }
+    }
+    for (const list of Object.values(additionsBySkuId)) {
+      for (const add of list) {
+        if (add.ingredientId) set.add(add.ingredientId);
+      }
+    }
     return set;
-  }, [formulas]);
+  }, [formulas, subRecipes, additionsBySkuId]);
 
   const costsByIngredientId = useMemo(() => {
     const map: Record<string, IngredientCostRecord> = {};
@@ -614,7 +730,7 @@ export default function CostingPage() {
           isScrapSink: item.isScrapSink,
           ovenUnitsPerLoad: item.ovenUnitsPerLoad,
           rackUnitsPerPan: item.rackUnitsPerPan,
-          additions: [],
+          additions: additionsBySkuId[item.id] ?? [],
         };
         const financial: SkuFinancialRecord = {
           skuId: item.id,
@@ -643,7 +759,7 @@ export default function CostingPage() {
     return calculateBakeDayPnL({
       items,
       ingredientsById,
-      subRecipesById: {},
+      subRecipesById,
       costsByIngredientId,
       config,
     });
@@ -651,7 +767,9 @@ export default function CostingPage() {
     skuItems,
     formulasById,
     skuDrafts,
+    additionsBySkuId,
     ingredientsById,
+    subRecipesById,
     costsByIngredientId,
     config,
   ]);
@@ -718,10 +836,8 @@ export default function CostingPage() {
       return next;
     });
     if (
-      !(
-        Object.keys(patch).every(
-          (k) => k === 'plannedRetailUnits' || k === 'plannedWholesaleUnits'
-        )
+      !Object.keys(patch).every(
+        (k) => k === 'plannedRetailUnits' || k === 'plannedWholesaleUnits'
       )
     ) {
       setHasUnsaved(true);
@@ -808,7 +924,9 @@ export default function CostingPage() {
         supplier_name: string | null;
         updated_at: string;
       }> = [];
-      const costUpdates: Array<PromiseLike<{ error: { message: string } | null }>> = [];
+      const costUpdates: Array<
+        PromiseLike<{ error: { message: string } | null }>
+      > = [];
 
       for (const ing of ingredients) {
         const draft = ingredientCosts[ing.id] ?? {
@@ -937,7 +1055,9 @@ export default function CostingPage() {
         labor_batch_basis_units: number;
         updated_at: string;
       }> = [];
-      const finUpdates: Array<PromiseLike<{ error: { message: string } | null }>> = [];
+      const finUpdates: Array<
+        PromiseLike<{ error: { message: string } | null }>
+      > = [];
 
       const nextSkuDrafts: Record<string, SkuFinancialDraft> = {};
 
@@ -1023,7 +1143,7 @@ export default function CostingPage() {
               BenchOS · Costing &amp; Margins
             </h1>
             <p className="text-sm text-stone-400">
-              Track ingredient costs, per-unit retail &amp; wholesale margins, and daily P&amp;L break-even.
+              Track ingredient &amp; sub-recipe costs, per-unit retail &amp; wholesale margins, and daily P&amp;L break-even.
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -1053,7 +1173,7 @@ export default function CostingPage() {
 
         {loading ? (
           <div className="p-8 rounded-xl bg-stone-900 border border-stone-800 text-sm text-stone-400">
-            Loading formulas, ingredients, and saved costing settings...
+            Loading formulas, sub-recipes, additions, and saved costing settings...
           </div>
         ) : (
           <>
@@ -1253,7 +1373,7 @@ export default function CostingPage() {
                       onChange={(e) => setOnlyUsedIngredients(e.target.checked)}
                       className="rounded border-stone-600 accent-amber-500"
                     />
-                    Only used in formulas
+                    Only used in formulas &amp; sub-recipes
                   </label>
                   <input
                     type="text"
@@ -1373,11 +1493,25 @@ export default function CostingPage() {
                     const motherDough = formulasById[item.motherDoughId];
                     const draft = skuDrafts[item.id] ?? DEFAULT_SKU_DRAFT;
                     const breakdown = breakdownBySkuId.get(item.id);
+                    const itemAdditions = additionsBySkuId[item.id] ?? [];
                     const hasLines = Boolean(
                       motherDough &&
                         motherDough.lines.length > 0 &&
                         motherDough.lines.some((l) => l.bakersPct > 0)
                     );
+
+                    const additionLabels = itemAdditions.map((add) => {
+                      const name = add.subRecipeId
+                        ? subRecipesById[add.subRecipeId]?.nameEn ?? 'Sub-Recipe'
+                        : add.ingredientId
+                        ? ingredientsById[add.ingredientId]?.nameEn ?? 'Ingredient'
+                        : 'Addition';
+                      const qtyLabel =
+                        add.calcMode === 'pct_of_base_dough'
+                          ? `${add.amount}%`
+                          : `${add.amount}g`;
+                      return `${name} (${qtyLabel})`;
+                    });
 
                     return (
                       <div
@@ -1386,7 +1520,7 @@ export default function CostingPage() {
                       >
                         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 pb-3">
                           <div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <h3 className="text-base font-semibold text-stone-100">
                                 {item.nameEn}
                               </h3>
@@ -1395,12 +1529,25 @@ export default function CostingPage() {
                                   Creates SKU on save
                                 </span>
                               )}
+                              {itemAdditions.length > 0 && (
+                                <span className="text-[11px] px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300">
+                                  +{itemAdditions.length}{' '}
+                                  {itemAdditions.length === 1
+                                    ? 'addition'
+                                    : 'additions'}
+                                </span>
+                              )}
                             </div>
                             <p className="text-xs text-stone-400">
                               {hasLines && motherDough
                                 ? `Mother dough: ${motherDough.nameEn} (${motherDough.lines.length} lines)`
                                 : 'Add ingredient lines on the Formula Bench to calculate cost.'}
                             </p>
+                            {additionLabels.length > 0 && (
+                              <p className="text-xs text-amber-300/80 mt-0.5">
+                                Includes: {additionLabels.join(' · ')}
+                              </p>
+                            )}
                           </div>
 
                           {breakdown && (

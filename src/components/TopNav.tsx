@@ -6,7 +6,9 @@ import { usePathname } from 'next/navigation';
 const NAV_ITEMS = [
   { href: '/', label: 'Formula Bench' },
   { href: '/planner', label: 'Bake Day Planner' },
+  { href: '/sub-recipes', label: 'Sub-Recipes' },
   { href: '/costing', label: 'Costing & Margins' },
+  { href: '/labels', label: 'Labels & Bench' },
 ];
 
 export default function TopNav() {

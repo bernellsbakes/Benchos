@@ -1,478 +1,1901 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
 import {
-  calculateBakeDayPlan,
-  PlannedSku,
-  PlannerIngredientLine,
-} from '@/lib/bakeday';
+  calculateSkuDoughRequirement,
+  scaleMotherDough,
+} from '@/lib/math/bakers-math';
+import {
+  AdditionCalcMode,
+  AdditionStage,
+  FormulaStage,
+  IngredientRecord,
+  MotherDoughLineRecord,
+  MotherDoughRecord,
+  SkuAdditionRecord,
+  SkuRecord,
+  StorageZone,
+  SubRecipeLineRecord,
+  SubRecipeRecord,
+  roundTo,
+} from '@/lib/math/types';
 
-interface LoadedFormula {
+interface PlannerSku extends SkuRecord {
+  isDraft?: boolean;
+}
+
+interface SavedBakeDay {
   id: string;
-  name_en: string;
-  lines: PlannerIngredientLine[];
+  bakeDate: string;
+  ambientTempF: number;
+  flourTempF: number;
+  tapWaterTempF: number;
+  groupBowlsByBranch: boolean;
+  status: string | null;
 }
 
-interface SkuInputState {
-  targetUnits: number;
-  unitWeightGrams: number;
+interface BakeDayQtyDraft {
+  retailPar: number;
+  wholesaleQty: number;
 }
 
-function inferCategory(
-  nameEn: string,
-  isFlour: boolean,
-  hydrationPct: number,
-  stage: string | null
-): PlannerIngredientLine['category'] {
-  const name = nameEn.toLowerCase();
-  const stg = (stage ?? '').toLowerCase();
+interface ChecklistRecord {
+  id: string;
+  checked: boolean;
+  checkedAt: string | null;
+}
 
-  if (isFlour) return 'flour';
+interface EquipmentMixer {
+  id: string;
+  name: string;
+  maxBowlCapacityKg: number;
+  defaultFrictionFactorF: number;
+}
+
+interface BowlPlan {
+  groupKey: string;
+  title: string;
+  motherDoughId: string;
+  branchSkuId: string | null;
+  targetDdtF: number;
+  usesLevain: boolean;
+  requiredWaterTempF: number;
+  totalDoughG: number;
+  bowlCount: number;
+  doughPerBowlG: number;
+  skuSummary: string;
+  perBowlLines: Array<{
+    lineKey: string;
+    ingredientId: string;
+    nameEn: string;
+    nameEs: string | null;
+    stage: FormulaStage;
+    weightG: number;
+  }>;
+}
+
+function normalizeStorageZone(zone: string | null | undefined): StorageZone {
   if (
-    stg.includes('levain') ||
-    name.includes('levain') ||
-    name.includes('starter')
+    zone === 'dry_flours' ||
+    zone === 'cold_dairy_eggs' ||
+    zone === 'inclusions_pantry'
   ) {
-    return 'levain';
+    return zone;
   }
+  return 'inclusions_pantry';
+}
+
+function normalizeStage(stage: string | null | undefined): FormulaStage {
   if (
-    hydrationPct >= 80 ||
-    name.includes('water') ||
-    name.includes('milk')
+    stage === 'levain' ||
+    stage === 'base_mix' ||
+    stage === 'tourage_butter'
   ) {
-    return 'liquid';
+    return stage;
   }
-  if (name.includes('salt')) return 'salt';
-  if (stg.includes('inclusion') || stg.includes('fold')) return 'inclusion';
-  return 'other';
+  return 'base_mix';
+}
+
+function normalizeDoughType(
+  val: string | null | undefined
+): MotherDoughRecord['doughType'] {
+  if (val === 'laminated' || val === 'enriched') return val;
+  return 'lean_bread';
+}
+
+function normalizeCalcMode(val: string | null | undefined): AdditionCalcMode {
+  return val === 'pct_of_base_dough' ? 'pct_of_base_dough' : 'fixed_g_per_unit';
+}
+
+function normalizeAdditionStage(val: string | null | undefined): AdditionStage {
+  if (val === 'filling' || val === 'topping') return val;
+  return 'fold_in';
+}
+
+function makeChecklistKey(
+  motherDoughId: string,
+  branchSkuId: string | null,
+  bowlIndex: number,
+  ingredientLineKey: string
+): string {
+  return `${motherDoughId}::${branchSkuId ?? 'all'}::${bowlIndex}::${ingredientLineKey}`;
 }
 
 function formatWeight(grams: number): string {
   if (grams >= 1000) {
     return `${(grams / 1000).toFixed(2)} kg`;
   }
-  return `${grams.toLocaleString()} g`;
+  return `${Math.round(grams).toLocaleString()} g`;
+}
+
+function formatZoneLabel(zone: StorageZone): string {
+  if (zone === 'dry_flours') return 'Dry / Flours';
+  if (zone === 'cold_dairy_eggs') return 'Cold / Dairy & Eggs';
+  return 'Inclusions / Pantry';
+}
+
+function formatStageLabel(stage: string): string {
+  if (stage === 'levain') return 'Levain';
+  if (stage === 'tourage_butter') return 'Tourage Butter';
+  if (stage === 'fold_in') return 'Fold-In';
+  if (stage === 'filling') return 'Filling';
+  if (stage === 'topping') return 'Topping';
+  return 'Base Mix';
+}
+
+function DecimalInput({
+  value,
+  onChange,
+  placeholder = '0',
+  min = 0,
+  integerOnly = false,
+  suffix,
+}: {
+  value: number;
+  onChange: (val: number) => void;
+  placeholder?: string;
+  min?: number;
+  integerOnly?: boolean;
+  suffix?: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState('');
+
+  const displayValue = focused ? draft : value === 0 ? '' : String(value);
+
+  return (
+    <div className="relative">
+      <input
+        type="text"
+        inputMode={integerOnly ? 'numeric' : 'decimal'}
+        placeholder={placeholder}
+        value={displayValue}
+        onFocus={() => {
+          setFocused(true);
+          setDraft(value === 0 ? '' : String(value));
+        }}
+        onBlur={() => {
+          setFocused(false);
+          const parsed = integerOnly ? parseInt(draft, 10) : parseFloat(draft);
+          if (Number.isFinite(parsed)) {
+            onChange(Math.max(min, parsed));
+          } else {
+            onChange(min);
+          }
+        }}
+        onChange={(e) => {
+          const raw = e.target.value;
+          const pattern = integerOnly ? /^\d*$/ : /^\d*\.?\d*$/;
+          if (raw === '' || pattern.test(raw)) {
+            setDraft(raw);
+            if (raw === '' || raw === '.') {
+              onChange(min);
+            } else {
+              const parsed = integerOnly ? parseInt(raw, 10) : parseFloat(raw);
+              if (Number.isFinite(parsed)) {
+                onChange(Math.max(min, parsed));
+              }
+            }
+          }
+        }}
+        className={`w-full rounded-md bg-stone-950 border border-stone-700 py-1.5 pl-2.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500 ${
+          suffix ? 'pr-7' : 'pr-2.5'
+        }`}
+      />
+      {suffix && (
+        <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-stone-500">
+          {suffix}
+        </span>
+      )}
+    </div>
+  );
 }
 
 export default function BakeDayPlannerPage() {
   const supabase = useMemo(() => createClient(), []);
 
-  const [formulas, setFormulas] = useState<LoadedFormula[]>([]);
-  const [skuInputs, setSkuInputs] = useState<Record<string, SkuInputState>>({});
-  const [maxMixerKg, setMaxMixerKg] = useState<number>(40);
+  const [bakeryId, setBakeryId] = useState<string | null>(null);
+  const [userId, setUserId] = useState<string | null>(null);
+
+  // Master data
+  const [ingredients, setIngredients] = useState<IngredientRecord[]>([]);
+  const [formulas, setFormulas] = useState<MotherDoughRecord[]>([]);
+  const [skus, setSkus] = useState<PlannerSku[]>([]);
+  const [subRecipes, setSubRecipes] = useState<SubRecipeRecord[]>([]);
+  const [mixers, setMixers] = useState<EquipmentMixer[]>([]);
+  const [savedBakeDays, setSavedBakeDays] = useState<SavedBakeDay[]>([]);
+
+  // Active Bake Day state
+  const [activeBakeDayId, setActiveBakeDayId] = useState<string | null>(null);
+  const [bakeDate, setBakeDate] = useState<string>('');
+  const [ambientTempF, setAmbientTempF] = useState<number>(72);
+  const [flourTempF, setFlourTempF] = useState<number>(70);
+  const [tapWaterTempF, setTapWaterTempF] = useState<number>(60);
+  const [groupBowlsByBranch, setGroupBowlsByBranch] = useState<boolean>(false);
+
+  // Mixer / Levain controls
+  const [selectedMixerId, setSelectedMixerId] = useState<string>('');
+  const [maxMixerKg, setMaxMixerKg] = useState<number>(50);
+  const [frictionFactorF, setFrictionFactorF] = useState<number>(24);
   const [levainBufferPct, setLevainBufferPct] = useState<number>(10);
-  const [loading, setLoading] = useState<boolean>(true);
+
+  // Per-SKU quantities & live bowl checkboxes
+  const [qtyBySkuId, setQtyBySkuId] = useState<Record<string, BakeDayQtyDraft>>(
+    {}
+  );
+  const [checklists, setChecklists] = useState<Record<string, ChecklistRecord>>(
+    {}
+  );
+
+  // UI state
+  const [loading, setLoading] = useState(true);
+  const [loadingDay, setLoadingDay] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [hasUnsaved, setHasUnsaved] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    async function loadFormulas() {
+    setBakeDate((prev) => prev || new Date().toISOString().slice(0, 10));
+  }, []);
+
+  const loadBakeDayDetails = async (
+    activeBakeryId: string,
+    day: SavedBakeDay
+  ) => {
+    setLoadingDay(true);
+    setError(null);
+    setStatusMsg(null);
+
+    try {
+      const [itemsRes, checkRes] = await Promise.all([
+        supabase
+          .from('bake_day_items')
+          .select('sku_id, retail_par, wholesale_qty')
+          .eq('bakery_id', activeBakeryId)
+          .eq('bake_day_id', day.id),
+        supabase
+          .from('bowl_checklists')
+          .select(
+            'id, mother_dough_id, branch_sku_id, bowl_index, ingredient_line_key, checked, checked_at'
+          )
+          .eq('bakery_id', activeBakeryId)
+          .eq('bake_day_id', day.id),
+      ]);
+
+      if (itemsRes.error) throw new Error(itemsRes.error.message);
+      if (checkRes.error) throw new Error(checkRes.error.message);
+
+      const nextQty: Record<string, BakeDayQtyDraft> = {};
+      for (const row of itemsRes.data ?? []) {
+        nextQty[row.sku_id] = {
+          retailPar: Number(row.retail_par ?? 0),
+          wholesaleQty: Number(row.wholesale_qty ?? 0),
+        };
+      }
+
+      const nextChecks: Record<string, ChecklistRecord> = {};
+      for (const row of checkRes.data ?? []) {
+        const key = makeChecklistKey(
+          row.mother_dough_id,
+          row.branch_sku_id ?? null,
+          Number(row.bowl_index ?? 1),
+          row.ingredient_line_key
+        );
+        nextChecks[key] = {
+          id: row.id,
+          checked: Boolean(row.checked),
+          checkedAt: row.checked_at ?? null,
+        };
+      }
+
+      setActiveBakeDayId(day.id);
+      setBakeDate(day.bakeDate);
+      setAmbientTempF(day.ambientTempF);
+      setFlourTempF(day.flourTempF);
+      setTapWaterTempF(day.tapWaterTempF);
+      setGroupBowlsByBranch(day.groupBowlsByBranch);
+      setQtyBySkuId(nextQty);
+      setChecklists(nextChecks);
+      setHasUnsaved(false);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to load bake day.'
+      );
+    } finally {
+      setLoadingDay(false);
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadAll() {
       setLoading(true);
       setError(null);
 
-      const { data: doughs, error: doughErr } = await supabase
-        .from('mother_doughs')
-        .select('id, name_en')
-        .order('name_en', { ascending: true });
+      try {
+        const [{ data: userData }, { data: resolvedBakeryId, error: bakeryErr }] =
+          await Promise.all([
+            supabase.auth.getUser(),
+            supabase.rpc('ensure_user_bakery', { default_name: 'My Bakery' }),
+          ]);
 
-      if (doughErr) {
-        setError(doughErr.message);
-        setLoading(false);
-        return;
-      }
+        if (!active) return;
+        setUserId(userData.user?.id ?? null);
 
-      if (!doughs || doughs.length === 0) {
-        setFormulas([]);
-        setLoading(false);
-        return;
-      }
+        if (bakeryErr || !resolvedBakeryId) {
+          throw new Error(
+            bakeryErr?.message ||
+              'Could not load your bakery workspace. Please sign in at /login.'
+          );
+        }
 
-      const doughIds = doughs.map((d) => d.id);
-      const { data: linesData, error: linesErr } = await supabase
-        .from('mother_dough_lines')
-        .select(
-          'mother_dough_id, bakers_pct, stage, sort_order, ingredients(id, name_en, is_flour, hydration_pct)'
-        )
-        .in('mother_dough_id', doughIds)
-        .order('sort_order', { ascending: true });
+        const activeBakeryId = String(resolvedBakeryId);
+        setBakeryId(activeBakeryId);
 
-      if (linesErr) {
-        setError(linesErr.message);
-        setLoading(false);
-        return;
-      }
+        const [
+          ingRes,
+          doughRes,
+          skusRes,
+          addRes,
+          subRes,
+          subLinesRes,
+          equipRes,
+          daysRes,
+        ] = await Promise.all([
+          supabase
+            .from('ingredients')
+            .select(
+              'id, name_en, name_es, storage_zone, is_flour, hydration_pct, allergens'
+            )
+            .eq('bakery_id', activeBakeryId)
+            .order('name_en', { ascending: true }),
+          supabase
+            .from('mother_doughs')
+            .select(
+              'id, name_en, name_es, dough_type, target_ddt_f, uses_levain, levain_hydration_pct, levain_seed_pct, levain_scrape_buffer_pct, round_up_whole_patons, paton_dough_weight_g, paton_butter_weight_g, trim_scrap_pct'
+            )
+            .eq('bakery_id', activeBakeryId)
+            .order('name_en', { ascending: true }),
+          supabase
+            .from('skus')
+            .select(
+              'id, mother_dough_id, name_en, name_es, unit_raw_weight_g, bake_loss_pct, units_per_paton, is_scrap_sink, oven_units_per_load, rack_units_per_pan, active'
+            )
+            .eq('bakery_id', activeBakeryId)
+            .order('name_en', { ascending: true }),
+          supabase
+            .from('sku_additions')
+            .select(
+              'id, sku_id, ingredient_id, sub_recipe_id, calc_mode, amount, stage, prep_offset_days, sort_order'
+            )
+            .eq('bakery_id', activeBakeryId)
+            .order('sort_order', { ascending: true }),
+          supabase
+            .from('sub_recipes')
+            .select('id, name_en, name_es, prep_offset_days, yield_weight_g')
+            .eq('bakery_id', activeBakeryId)
+            .order('name_en', { ascending: true }),
+          supabase
+            .from('sub_recipe_lines')
+            .select('sub_recipe_id, ingredient_id, weight_g, sort_order')
+            .eq('bakery_id', activeBakeryId)
+            .order('sort_order', { ascending: true }),
+          supabase
+            .from('equipment_profiles')
+            .select(
+              'id, name, equipment_type, max_bowl_capacity_kg, default_friction_factor_f'
+            )
+            .eq('bakery_id', activeBakeryId)
+            .order('name', { ascending: true }),
+          supabase
+            .from('bake_days')
+            .select(
+              'id, bake_date, ambient_temp_f, flour_temp_f, tap_water_temp_f, group_bowls_by_branch, status'
+            )
+            .eq('bakery_id', activeBakeryId)
+            .order('bake_date', { ascending: false })
+            .limit(30),
+        ]);
 
-      const linesByDough = new Map<string, PlannerIngredientLine[]>();
-      for (const row of linesData ?? []) {
-        const ing = row.ingredients as unknown as {
-          id: string;
-          name_en: string;
-          is_flour: boolean;
-          hydration_pct: number;
-        } | null;
+        if (!active) return;
 
-        if (!ing) continue;
+        const firstErr =
+          ingRes.error ||
+          doughRes.error ||
+          skusRes.error ||
+          addRes.error ||
+          subRes.error ||
+          subLinesRes.error ||
+          equipRes.error ||
+          daysRes.error;
 
-        const list = linesByDough.get(row.mother_dough_id) ?? [];
-        list.push({
-          ingredientId: ing.id,
-          name: ing.name_en,
-          category: inferCategory(
-            ing.name_en,
-            ing.is_flour,
-            Number(ing.hydration_pct ?? 0),
-            row.stage
-          ),
-          bakersPercent: Number(row.bakers_pct ?? 0),
-        });
-        linesByDough.set(row.mother_dough_id, list);
-      }
+        if (firstErr) throw new Error(firstErr.message);
 
-      const loaded: LoadedFormula[] = doughs.map((d) => ({
-        id: d.id,
-        name_en: d.name_en,
-        lines: linesByDough.get(d.id) ?? [],
-      }));
+        const loadedIngredients: IngredientRecord[] = (ingRes.data ?? []).map(
+          (row) => {
+            const nameLower = String(row.name_en ?? '').toLowerCase();
+            return {
+              id: row.id,
+              nameEn: row.name_en,
+              nameEs: row.name_es ?? null,
+              storageZone: normalizeStorageZone(row.storage_zone),
+              isFlour: Boolean(row.is_flour),
+              hydrationPct: Number(row.hydration_pct ?? 0),
+              isWater: nameLower.includes('water'),
+              isLevain:
+                nameLower.includes('levain') || nameLower.includes('starter'),
+              allergens: Array.isArray(row.allergens) ? row.allergens : [],
+            };
+          }
+        );
 
-      setFormulas(loaded);
-      setSkuInputs((prev) => {
-        const next = { ...prev };
-        for (const f of loaded) {
-          if (!next[f.id]) {
-            next[f.id] = { targetUnits: 0, unitWeightGrams: 900 };
+        const doughs = doughRes.data ?? [];
+        const linesByDough = new Map<string, MotherDoughLineRecord[]>();
+
+        if (doughs.length > 0) {
+          const doughIds = doughs.map((d) => d.id);
+          const { data: linesData, error: linesErr } = await supabase
+            .from('mother_dough_lines')
+            .select(
+              'mother_dough_id, bakers_pct, stage, sort_order, ingredients(id)'
+            )
+            .in('mother_dough_id', doughIds)
+            .order('sort_order', { ascending: true });
+
+          if (!active) return;
+          if (linesErr) throw new Error(linesErr.message);
+
+          for (const row of linesData ?? []) {
+            const ing = row.ingredients as unknown as { id: string } | null;
+            if (!ing) continue;
+            const list = linesByDough.get(row.mother_dough_id) ?? [];
+            list.push({
+              ingredientId: ing.id,
+              bakersPct: Number(row.bakers_pct ?? 0),
+              stage: normalizeStage(row.stage),
+              prepOffsetDays: 0,
+            });
+            linesByDough.set(row.mother_dough_id, list);
           }
         }
-        return next;
-      });
-      setLoading(false);
+
+        const loadedFormulas: MotherDoughRecord[] = doughs.map((d) => {
+          const lines = linesByDough.get(d.id) ?? [];
+          return {
+            id: d.id,
+            nameEn: d.name_en,
+            nameEs: d.name_es ?? null,
+            doughType: normalizeDoughType(d.dough_type),
+            targetDdtF: Number(d.target_ddt_f ?? 76),
+            usesLevain:
+              d.uses_levain != null
+                ? Boolean(d.uses_levain)
+                : lines.some((l) => l.stage === 'levain'),
+            levainHydrationPct: Number(d.levain_hydration_pct ?? 100),
+            levainSeedPct: Number(d.levain_seed_pct ?? 20),
+            levainScrapeBufferPct: Number(d.levain_scrape_buffer_pct ?? 10),
+            roundUpWholePatons: Boolean(d.round_up_whole_patons),
+            patonDoughWeightG:
+              d.paton_dough_weight_g != null
+                ? Number(d.paton_dough_weight_g)
+                : null,
+            patonButterWeightG:
+              d.paton_butter_weight_g != null
+                ? Number(d.paton_butter_weight_g)
+                : null,
+            trimScrapPct: Number(d.trim_scrap_pct ?? 0),
+            lines,
+          };
+        });
+
+        const subLinesBySub = new Map<string, SubRecipeLineRecord[]>();
+        for (const row of subLinesRes.data ?? []) {
+          const list = subLinesBySub.get(row.sub_recipe_id) ?? [];
+          list.push({
+            ingredientId: row.ingredient_id,
+            weightG: Number(row.weight_g ?? 0),
+          });
+          subLinesBySub.set(row.sub_recipe_id, list);
+        }
+
+        const loadedSubs: SubRecipeRecord[] = (subRes.data ?? []).map((s) => ({
+          id: s.id,
+          nameEn: s.name_en,
+          nameEs: s.name_es ?? null,
+          prepOffsetDays: Math.abs(Number(s.prep_offset_days ?? 0)),
+          yieldWeightG: Number(s.yield_weight_g ?? 0),
+          lines: subLinesBySub.get(s.id) ?? [],
+        }));
+
+        const additionsBySku = new Map<string, SkuAdditionRecord[]>();
+        for (const row of addRes.data ?? []) {
+          const list = additionsBySku.get(row.sku_id) ?? [];
+          list.push({
+            id: row.id,
+            ingredientId: row.ingredient_id ?? null,
+            subRecipeId: row.sub_recipe_id ?? null,
+            calcMode: normalizeCalcMode(row.calc_mode),
+            amount: Number(row.amount ?? 0),
+            stage: normalizeAdditionStage(row.stage),
+            prepOffsetDays: Math.abs(Number(row.prep_offset_days ?? 0)),
+          });
+          additionsBySku.set(row.sku_id, list);
+        }
+
+        const activeDbSkus = (skusRes.data ?? []).filter(
+          (s) => s.active !== false
+        );
+        const doughIdsWithSku = new Set(
+          activeDbSkus.map((s) => s.mother_dough_id)
+        );
+
+        const loadedSkus: PlannerSku[] = activeDbSkus.map((s) => ({
+          id: s.id,
+          motherDoughId: s.mother_dough_id,
+          nameEn: s.name_en,
+          nameEs: s.name_es ?? null,
+          unitRawWeightG: Number(s.unit_raw_weight_g ?? 900),
+          bakeLossPct: Number(s.bake_loss_pct ?? 12),
+          unitsPerPaton:
+            s.units_per_paton != null ? Number(s.units_per_paton) : null,
+          isScrapSink: Boolean(s.is_scrap_sink),
+          ovenUnitsPerLoad: Number(s.oven_units_per_load ?? 1),
+          rackUnitsPerPan: Number(s.rack_units_per_pan ?? 1),
+          additions: additionsBySku.get(s.id) ?? [],
+          isDraft: false,
+        }));
+
+        for (const f of loadedFormulas) {
+          if (doughIdsWithSku.has(f.id)) continue;
+          loadedSkus.push({
+            id: `draft_sku_${f.id}`,
+            motherDoughId: f.id,
+            nameEn: f.nameEn,
+            nameEs: f.nameEs ?? null,
+            unitRawWeightG: 900,
+            bakeLossPct: 12,
+            unitsPerPaton: null,
+            isScrapSink: false,
+            ovenUnitsPerLoad: 1,
+            rackUnitsPerPan: 1,
+            additions: [],
+            isDraft: true,
+          });
+        }
+
+        const loadedMixers: EquipmentMixer[] = (equipRes.data ?? [])
+          .filter((e) => Number(e.max_bowl_capacity_kg ?? 0) > 0)
+          .map((e) => ({
+            id: e.id,
+            name: e.name,
+            maxBowlCapacityKg: Number(e.max_bowl_capacity_kg ?? 50),
+            defaultFrictionFactorF: Number(e.default_friction_factor_f ?? 24),
+          }));
+
+        const loadedDays: SavedBakeDay[] = (daysRes.data ?? []).map((d) => ({
+          id: d.id,
+          bakeDate: d.bake_date,
+          ambientTempF: Number(d.ambient_temp_f ?? 72),
+          flourTempF: Number(d.flour_temp_f ?? 70),
+          tapWaterTempF: Number(d.tap_water_temp_f ?? 60),
+          groupBowlsByBranch: Boolean(d.group_bowls_by_branch),
+          status: d.status ?? null,
+        }));
+
+        setIngredients(loadedIngredients);
+        setFormulas(loadedFormulas);
+        setSubRecipes(loadedSubs);
+        setSkus(loadedSkus);
+        setMixers(loadedMixers);
+        setSavedBakeDays(loadedDays);
+
+        if (loadedMixers.length > 0) {
+          setSelectedMixerId(loadedMixers[0].id);
+          setMaxMixerKg(loadedMixers[0].maxBowlCapacityKg);
+          setFrictionFactorF(loadedMixers[0].defaultFrictionFactorF);
+        }
+
+        if (loadedDays.length > 0) {
+          await loadBakeDayDetails(activeBakeryId, loadedDays[0]);
+        }
+      } catch (err) {
+        if (!active) return;
+        setError(
+          err instanceof Error ? err.message : 'Failed to load bake planner.'
+        );
+      } finally {
+        if (active) setLoading(false);
+      }
     }
 
-    loadFormulas();
+    loadAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [supabase]);
 
-  const plannedSkus: PlannedSku[] = useMemo(() => {
-    return formulas.map((f) => {
-      const input = skuInputs[f.id] ?? { targetUnits: 0, unitWeightGrams: 900 };
-      return {
-        formulaId: f.id,
-        formulaName: f.name_en,
-        targetUnits: input.targetUnits,
-        unitWeightGrams: input.unitWeightGrams,
-        lines: f.lines,
+  const ingredientsById = useMemo(() => {
+    const map: Record<string, IngredientRecord> = {};
+    for (const ing of ingredients) map[ing.id] = ing;
+    return map;
+  }, [ingredients]);
+
+  const formulasById = useMemo(() => {
+    const map: Record<string, MotherDoughRecord> = {};
+    for (const f of formulas) map[f.id] = f;
+    return map;
+  }, [formulas]);
+
+  const subRecipesById = useMemo(() => {
+    const map: Record<string, SubRecipeRecord> = {};
+    for (const s of subRecipes) map[s.id] = s;
+    return map;
+  }, [subRecipes]);
+
+  // Master Bake Day Plan computation
+  const plan = useMemo(() => {
+    const maxBowlG = Math.max(1, maxMixerKg) * 1000;
+
+    const groups = new Map<
+      string,
+      {
+        motherDough: MotherDoughRecord;
+        branchSkuId: string | null;
+        title: string;
+        totalDoughG: number;
+        skuLabels: string[];
+      }
+    >();
+
+    let totalRetailUnits = 0;
+    let totalWholesaleUnits = 0;
+
+    const masterPullMap = new Map<
+      string,
+      {
+        ingredientId: string;
+        nameEn: string;
+        storageZone: StorageZone;
+        totalWeightG: number;
+      }
+    >();
+
+    const subRecipePullMap = new Map<
+      string,
+      {
+        subRecipeId: string;
+        nameEn: string;
+        prepOffsetDays: number;
+        totalWeightG: number;
+        batchesNeeded: number;
+      }
+    >();
+
+    const rawAdditionsPullMap = new Map<
+      string,
+      {
+        key: string;
+        nameEn: string;
+        stage: AdditionStage;
+        prepOffsetDays: number;
+        totalWeightG: number;
+      }
+    >();
+
+    const addMasterIngredient = (ingredientId: string, weightG: number) => {
+      if (weightG <= 0) return;
+      const ing = ingredientsById[ingredientId];
+      if (!ing) return;
+      const existing = masterPullMap.get(ingredientId);
+      if (existing) {
+        existing.totalWeightG += weightG;
+      } else {
+        masterPullMap.set(ingredientId, {
+          ingredientId,
+          nameEn: ing.nameEn,
+          storageZone: ing.storageZone,
+          totalWeightG: weightG,
+        });
+      }
+    };
+
+    for (const sku of skus) {
+      const q = qtyBySkuId[sku.id] ?? { retailPar: 0, wholesaleQty: 0 };
+      const retail = Math.max(0, Math.round(q.retailPar));
+      const wholesale = Math.max(0, Math.round(q.wholesaleQty));
+      const units = retail + wholesale;
+      if (units <= 0) continue;
+
+      const motherDough = formulasById[sku.motherDoughId];
+      if (
+        !motherDough ||
+        motherDough.lines.length === 0 ||
+        !motherDough.lines.some((l) => l.bakersPct > 0)
+      ) {
+        continue;
+      }
+
+      totalRetailUnits += retail;
+      totalWholesaleUnits += wholesale;
+
+      const req = calculateSkuDoughRequirement(sku, units);
+      const groupKey = groupBowlsByBranch
+        ? `${motherDough.id}::${sku.id}`
+        : motherDough.id;
+
+      const existingGroup = groups.get(groupKey);
+      if (existingGroup) {
+        existingGroup.totalDoughG += req.baseDoughRequiredG;
+        existingGroup.skuLabels.push(`${sku.nameEn} (${units})`);
+      } else {
+        groups.set(groupKey, {
+          motherDough,
+          branchSkuId: groupBowlsByBranch && !sku.isDraft ? sku.id : null,
+          title: groupBowlsByBranch
+            ? `${sku.nameEn} — ${motherDough.nameEn}`
+            : motherDough.nameEn,
+          totalDoughG: req.baseDoughRequiredG,
+          skuLabels: [`${sku.nameEn} (${units})`],
+        });
+      }
+
+      for (const add of sku.additions) {
+        const addWeightG =
+          add.calcMode === 'pct_of_base_dough'
+            ? req.baseDoughRequiredG * (add.amount / 100)
+            : add.amount * units;
+        if (addWeightG <= 0) continue;
+
+        if (add.ingredientId) {
+          addMasterIngredient(add.ingredientId, addWeightG);
+          const ing = ingredientsById[add.ingredientId];
+          const key = `${add.ingredientId}::${add.stage}`;
+          const prev = rawAdditionsPullMap.get(key);
+          if (prev) {
+            prev.totalWeightG += addWeightG;
+          } else {
+            rawAdditionsPullMap.set(key, {
+              key,
+              nameEn: ing?.nameEn ?? 'Unknown Ingredient',
+              stage: add.stage,
+              prepOffsetDays: add.prepOffsetDays,
+              totalWeightG: addWeightG,
+            });
+          }
+        } else if (add.subRecipeId && subRecipesById[add.subRecipeId]) {
+          const sub = subRecipesById[add.subRecipeId];
+          const prev = subRecipePullMap.get(sub.id);
+          const nextTotal = (prev?.totalWeightG ?? 0) + addWeightG;
+          subRecipePullMap.set(sub.id, {
+            subRecipeId: sub.id,
+            nameEn: sub.nameEn,
+            prepOffsetDays: Math.max(add.prepOffsetDays, sub.prepOffsetDays),
+            totalWeightG: nextTotal,
+            batchesNeeded:
+              sub.yieldWeightG > 0 ? nextTotal / sub.yieldWeightG : 0,
+          });
+
+          if (sub.yieldWeightG > 0) {
+            const scale = addWeightG / sub.yieldWeightG;
+            for (const sl of sub.lines) {
+              addMasterIngredient(sl.ingredientId, sl.weightG * scale);
+            }
+          }
+        }
+      }
+    }
+
+    const bowlPlans: BowlPlan[] = [];
+    let totalLevainNeededG = 0;
+
+    for (const [groupKey, group] of groups.entries()) {
+      const scaledTotal = scaleMotherDough(
+        group.motherDough,
+        ingredientsById,
+        group.totalDoughG
+      );
+
+      for (const line of scaledTotal.lines) {
+        addMasterIngredient(line.ingredientId, line.weightG);
+        const ing = ingredientsById[line.ingredientId];
+        const formulaLine = group.motherDough.lines.find(
+          (fl) => fl.ingredientId === line.ingredientId
+        );
+        if (formulaLine?.stage === 'levain' || ing?.isLevain) {
+          totalLevainNeededG += line.weightG;
+        }
+      }
+
+      const bowlCount = Math.max(1, Math.ceil(group.totalDoughG / maxBowlG));
+      const doughPerBowlG = group.totalDoughG / bowlCount;
+
+      const scaledPerBowl = scaleMotherDough(
+        group.motherDough,
+        ingredientsById,
+        doughPerBowlG
+      );
+
+      const usesLevain = group.motherDough.usesLevain;
+      const requiredWaterTempF = usesLevain
+        ? 4 * group.motherDough.targetDdtF -
+          ambientTempF -
+          flourTempF -
+          ambientTempF -
+          frictionFactorF
+        : 3 * group.motherDough.targetDdtF -
+          ambientTempF -
+          flourTempF -
+          frictionFactorF;
+
+      bowlPlans.push({
+        groupKey,
+        title: group.title,
+        motherDoughId: group.motherDough.id,
+        branchSkuId: group.branchSkuId,
+        targetDdtF: group.motherDough.targetDdtF,
+        usesLevain,
+        requiredWaterTempF: roundTo(requiredWaterTempF, 1),
+        totalDoughG: roundTo(group.totalDoughG, 1),
+        bowlCount,
+        doughPerBowlG: roundTo(doughPerBowlG, 1),
+        skuSummary: group.skuLabels.join(' · '),
+        perBowlLines: scaledPerBowl.lines.map((line) => {
+          const ing = ingredientsById[line.ingredientId];
+          const fl = group.motherDough.lines.find(
+            (l) => l.ingredientId === line.ingredientId
+          );
+          return {
+            lineKey: `${fl?.stage ?? 'base_mix'}:${line.ingredientId}`,
+            ingredientId: line.ingredientId,
+            nameEn: ing?.nameEn ?? 'Unknown Ingredient',
+            nameEs: ing?.nameEs ?? null,
+            stage: fl?.stage ?? 'base_mix',
+            weightG: roundTo(line.weightG, 1),
+          };
+        }),
+      });
+    }
+
+    let levainBuild: {
+      neededG: number;
+      totalBuildG: number;
+      flourG: number;
+      waterG: number;
+      seedG: number;
+    } | null = null;
+
+    if (totalLevainNeededG > 0) {
+      const totalBuildG =
+        totalLevainNeededG * (1 + Math.max(0, levainBufferPct) / 100);
+      const flourG = totalBuildG / (1 + 1 + 0.2);
+      const waterG = flourG;
+      const seedG = flourG * 0.2;
+      levainBuild = {
+        neededG: roundTo(totalLevainNeededG, 1),
+        totalBuildG: roundTo(totalBuildG, 1),
+        flourG: roundTo(flourG, 1),
+        waterG: roundTo(waterG, 1),
+        seedG: roundTo(seedG, 1),
       };
+    }
+
+    const totalDoughWeightG = bowlPlans.reduce((s, b) => s + b.totalDoughG, 0);
+    const totalBowls = bowlPlans.reduce((s, b) => s + b.bowlCount, 0);
+
+    const masterPull = Array.from(masterPullMap.values()).sort((a, b) => {
+      if (a.storageZone !== b.storageZone) {
+        return a.storageZone.localeCompare(b.storageZone);
+      }
+      return b.totalWeightG - a.totalWeightG;
     });
-  }, [formulas, skuInputs]);
 
-  const plan = useMemo(
-    () =>
-      calculateBakeDayPlan(plannedSkus, {
-        maxMixerCapacityGrams: Math.max(1, maxMixerKg) * 1000,
-        levainBufferPercent: Math.max(0, levainBufferPct),
-        levainHydrationPercent: 100,
-        levainSeedPercent: 20,
-      }),
-    [plannedSkus, maxMixerKg, levainBufferPct]
-  );
+    const subRecipePull = Array.from(subRecipePullMap.values()).sort(
+      (a, b) => b.prepOffsetDays - a.prepOffsetDays
+    );
 
-  const updateSkuInput = (
-    formulaId: string,
-    field: keyof SkuInputState,
-    value: number
+    const rawAdditionsPull = Array.from(rawAdditionsPullMap.values()).sort(
+      (a, b) => b.prepOffsetDays - a.prepOffsetDays
+    );
+
+    return {
+      totalRetailUnits,
+      totalWholesaleUnits,
+      totalUnits: totalRetailUnits + totalWholesaleUnits,
+      totalDoughWeightG: roundTo(totalDoughWeightG, 1),
+      totalBowls,
+      bowlPlans,
+      levainBuild,
+      masterPull,
+      subRecipePull,
+      rawAdditionsPull,
+    };
+  }, [
+    skus,
+    qtyBySkuId,
+    formulasById,
+    ingredientsById,
+    subRecipesById,
+    maxMixerKg,
+    groupBowlsByBranch,
+    ambientTempF,
+    flourTempF,
+    frictionFactorF,
+    levainBufferPct,
+  ]);
+
+  const handleStartNewBakeDay = () => {
+    setActiveBakeDayId(null);
+    setBakeDate(new Date().toISOString().slice(0, 10));
+    setQtyBySkuId({});
+    setChecklists({});
+    setHasUnsaved(false);
+    setStatusMsg(null);
+    setError(null);
+  };
+
+  const handleSelectSavedDay = async (dayId: string) => {
+    if (!bakeryId) return;
+    const found = savedBakeDays.find((d) => d.id === dayId);
+    if (!found) return;
+    await loadBakeDayDetails(bakeryId, found);
+  };
+
+  const handleUpdateQty = (
+    skuId: string,
+    patch: Partial<BakeDayQtyDraft>
   ) => {
-    setSkuInputs((prev) => ({
+    setQtyBySkuId((prev) => ({
       ...prev,
-      [formulaId]: {
-        ...(prev[formulaId] ?? { targetUnits: 0, unitWeightGrams: 900 }),
-        [field]: Number.isNaN(value) ? 0 : Math.max(0, value),
+      [skuId]: {
+        ...(prev[skuId] ?? { retailPar: 0, wholesaleQty: 0 }),
+        ...patch,
       },
     }));
+    setHasUnsaved(true);
+    setStatusMsg(null);
+  };
+
+  const handleSaveBakeDay = async () => {
+    if (!bakeryId) return;
+    setSaving(true);
+    setError(null);
+    setStatusMsg(null);
+
+    try {
+      const effectiveBakeDate =
+        bakeDate || new Date().toISOString().slice(0, 10);
+
+      // 1. Ensure any planned draft SKU has a real row in `skus`
+      const draftIdToRealId = new Map<string, string>();
+      const nextSkus: PlannerSku[] = [];
+
+      for (const sku of skus) {
+        const q = qtyBySkuId[sku.id] ?? { retailPar: 0, wholesaleQty: 0 };
+        const hasUnits = q.retailPar + q.wholesaleQty > 0;
+
+        if (sku.isDraft && hasUnits) {
+          const { data: insertedSku, error: skuInsErr } = await supabase
+            .from('skus')
+            .insert({
+              bakery_id: bakeryId,
+              mother_dough_id: sku.motherDoughId,
+              name_en: sku.nameEn,
+              name_es: sku.nameEs ?? null,
+              unit_raw_weight_g: sku.unitRawWeightG,
+              bake_loss_pct: sku.bakeLossPct,
+              is_scrap_sink: false,
+              oven_units_per_load: 1,
+              rack_units_per_pan: 1,
+              active: true,
+            })
+            .select('id')
+            .single();
+
+          if (skuInsErr || !insertedSku) {
+            throw new Error(
+              skuInsErr?.message || `Failed to create SKU for ${sku.nameEn}`
+            );
+          }
+
+          draftIdToRealId.set(sku.id, insertedSku.id);
+          nextSkus.push({ ...sku, id: insertedSku.id, isDraft: false });
+        } else {
+          nextSkus.push(sku);
+        }
+      }
+
+      // 2. Insert or update `bake_days`
+      let savedDayId = activeBakeDayId;
+      const dayPayload = {
+        bake_date: effectiveBakeDate,
+        ambient_temp_f: ambientTempF,
+        flour_temp_f: flourTempF,
+        tap_water_temp_f: tapWaterTempF,
+        group_bowls_by_branch: groupBowlsByBranch,
+      };
+
+      let savedStatus: string | null = null;
+
+      if (savedDayId) {
+        const { data: updDay, error: updErr } = await supabase
+          .from('bake_days')
+          .update(dayPayload)
+          .eq('id', savedDayId)
+          .eq('bakery_id', bakeryId)
+          .select('id, status')
+          .single();
+
+        if (updErr || !updDay) {
+          throw new Error(updErr?.message || 'Failed to update bake day.');
+        }
+        savedStatus = updDay.status ?? null;
+      } else {
+        const { data: insDay, error: insErr } = await supabase
+          .from('bake_days')
+          .insert({
+            bakery_id: bakeryId,
+            ...dayPayload,
+          })
+          .select('id, status')
+          .single();
+
+        if (insErr || !insDay) {
+          throw new Error(insErr?.message || 'Failed to save new bake day.');
+        }
+        savedDayId = insDay.id;
+        savedStatus = insDay.status ?? null;
+      }
+
+      // 3. Replace `bake_day_items` for this bake day
+      const { error: delItemsErr } = await supabase
+        .from('bake_day_items')
+        .delete()
+        .eq('bake_day_id', savedDayId)
+        .eq('bakery_id', bakeryId);
+
+      if (delItemsErr) throw new Error(delItemsErr.message);
+
+      const remappedQty: Record<string, BakeDayQtyDraft> = {};
+      const itemRows: Array<{
+        bakery_id: string;
+        bake_day_id: string;
+        sku_id: string;
+        retail_par: number;
+        wholesale_qty: number;
+      }> = [];
+
+      for (const [oldSkuId, q] of Object.entries(qtyBySkuId)) {
+        const realSkuId = draftIdToRealId.get(oldSkuId) ?? oldSkuId;
+        const retail = Math.max(0, Math.round(q.retailPar));
+        const wholesale = Math.max(0, Math.round(q.wholesaleQty));
+        remappedQty[realSkuId] = { retailPar: retail, wholesaleQty: wholesale };
+
+        if (retail + wholesale > 0 && !realSkuId.startsWith('draft_sku_')) {
+          itemRows.push({
+            bakery_id: bakeryId,
+            bake_day_id: savedDayId!,
+            sku_id: realSkuId,
+            retail_par: retail,
+            wholesale_qty: wholesale,
+          });
+        }
+      }
+
+      if (itemRows.length > 0) {
+        const { error: insItemsErr } = await supabase
+          .from('bake_day_items')
+          .insert(itemRows);
+        if (insItemsErr) throw new Error(insItemsErr.message);
+      }
+
+      const savedRecord: SavedBakeDay = {
+        id: savedDayId!,
+        bakeDate: effectiveBakeDate,
+        ambientTempF,
+        flourTempF,
+        tapWaterTempF,
+        groupBowlsByBranch,
+        status: savedStatus,
+      };
+
+      setBakeDate(effectiveBakeDate);
+      setSkus(nextSkus);
+      setQtyBySkuId(remappedQty);
+      setActiveBakeDayId(savedDayId);
+      setSavedBakeDays((prev) => {
+        const exists = prev.some((d) => d.id === savedRecord.id);
+        const list = exists
+          ? prev.map((d) => (d.id === savedRecord.id ? savedRecord : d))
+          : [savedRecord, ...prev];
+        return list.sort((a, b) => b.bakeDate.localeCompare(a.bakeDate));
+      });
+      setHasUnsaved(false);
+      setStatusMsg(
+        `Bake Day (${effectiveBakeDate}) saved! Live bowl checkboxes are now synced.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to save bake day.'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleChecklist = async (params: {
+    motherDoughId: string;
+    branchSkuId: string | null;
+    bowlIndex: number;
+    ingredientLineKey: string;
+  }) => {
+    const key = makeChecklistKey(
+      params.motherDoughId,
+      params.branchSkuId,
+      params.bowlIndex,
+      params.ingredientLineKey
+    );
+    const existing = checklists[key];
+    const nextChecked = !(existing?.checked ?? false);
+    const nowIso = nextChecked ? new Date().toISOString() : null;
+
+    setChecklists((prev) => ({
+      ...prev,
+      [key]: {
+        id: existing?.id ?? '',
+        checked: nextChecked,
+        checkedAt: nowIso,
+      },
+    }));
+
+    if (!bakeryId || !activeBakeDayId) {
+      return;
+    }
+
+    try {
+      if (existing?.id) {
+        const { error: updErr } = await supabase
+          .from('bowl_checklists')
+          .update({
+            checked: nextChecked,
+            checked_at: nowIso,
+            checked_by: nextChecked ? userId : null,
+          })
+          .eq('id', existing.id)
+          .eq('bakery_id', bakeryId);
+
+        if (updErr) throw new Error(updErr.message);
+      } else {
+        const { data: inserted, error: insErr } = await supabase
+          .from('bowl_checklists')
+          .insert({
+            bakery_id: bakeryId,
+            bake_day_id: activeBakeDayId,
+            mother_dough_id: params.motherDoughId,
+            branch_sku_id: params.branchSkuId,
+            bowl_index: params.bowlIndex,
+            ingredient_line_key: params.ingredientLineKey,
+            checked: nextChecked,
+            checked_at: nowIso,
+            checked_by: nextChecked ? userId : null,
+          })
+          .select('id')
+          .single();
+
+        if (insErr || !inserted) {
+          throw new Error(insErr?.message || 'Failed to save checklist item.');
+        }
+
+        setChecklists((prev) => ({
+          ...prev,
+          [key]: {
+            id: inserted.id,
+            checked: nextChecked,
+            checkedAt: nowIso,
+          },
+        }));
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to sync bowl checkbox.'
+      );
+    }
   };
 
   return (
-    <main className="min-h-screen bg-stone-950 text-stone-100 p-4 md:p-8">
+    <main className="min-h-screen bg-stone-950 text-stone-100 p-4 md:p-8 print:bg-white print:text-black print:p-0">
       <div className="max-w-6xl mx-auto space-y-6">
-        {/* Top Navigation */}
-        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-800 pb-4">
+        {/* Header */}
+        <header className="print:hidden flex flex-wrap items-center justify-between gap-4 border-b border-stone-800 pb-4">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-amber-400">
               BenchOS · Bake Day Planner
             </h1>
             <p className="text-sm text-stone-400">
-              Combine multiple saved formulas into one master pull, levain build, and mixer schedule.
+              Schedule retail &amp; wholesale runs, calculate DDT mix water temps, and check off bowls live.
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <Link
-              href="/"
-              className="px-4 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-sm font-medium text-stone-200 transition"
+          <div className="flex flex-wrap items-center gap-2">
+            {hasUnsaved && (
+              <span className="text-xs text-amber-300">Unsaved changes</span>
+            )}
+            <button
+              type="button"
+              onClick={handleStartNewBakeDay}
+              className="px-3.5 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-sm font-medium text-stone-200 cursor-pointer"
             >
-              ← Formula Bench
-            </Link>
+              + New Bake Day
+            </button>
+            <button
+              type="button"
+              onClick={handleSaveBakeDay}
+              disabled={loading || saving}
+              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
+            >
+              {saving
+                ? 'Saving...'
+                : activeBakeDayId
+                ? 'Update Bake Day'
+                : 'Save Bake Day'}
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="px-3.5 py-2 rounded-lg bg-stone-100 hover:bg-white text-sm font-semibold text-stone-950 cursor-pointer"
+            >
+              Print Plan
+            </button>
           </div>
         </header>
 
-        {/* Global Settings */}
-        <section className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 bg-stone-900 border border-stone-800 rounded-xl p-4">
-          <div>
-            <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
-              Max Mixer Capacity (kg)
-            </label>
-            <input
-              type="number"
-              min={1}
-              placeholder="40"
-              value={maxMixerKg === 0 ? '' : maxMixerKg}
-              onChange={(e) => setMaxMixerKg(Number(e.target.value))}
-              className="w-full rounded-lg bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100"
-            />
-          </div>
-          <div>
-            <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
-              Levain Scrape Buffer (%)
-            </label>
-            <input
-              type="number"
-              min={0}
-              placeholder="10"
-              value={levainBufferPct === 0 ? '' : levainBufferPct}
-              onChange={(e) => setLevainBufferPct(Number(e.target.value))}
-              className="w-full rounded-lg bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100"
-            />
-          </div>
-          <div className="bg-stone-950/60 rounded-lg p-3 border border-stone-800">
-            <div className="text-xs uppercase tracking-wider text-stone-400">
-              Total Units
-            </div>
-            <div className="text-2xl font-bold text-stone-100">
-              {plan.totalUnits.toLocaleString()}
-            </div>
-          </div>
-          <div className="bg-stone-950/60 rounded-lg p-3 border border-stone-800">
-            <div className="text-xs uppercase tracking-wider text-stone-400">
-              Total Dough Weight
-            </div>
-            <div className="text-2xl font-bold text-amber-400">
-              {formatWeight(plan.totalDoughGrams)}
-            </div>
-          </div>
-        </section>
-
         {error && (
-          <div className="p-4 rounded-xl bg-red-950/60 border border-red-800 text-red-200 text-sm">
-            Error loading formulas: {error}
+          <div className="print:hidden p-4 rounded-xl bg-red-950/60 border border-red-800 text-red-200 text-sm">
+            {error}
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left Column: Formula Production Counts */}
-          <section className="lg:col-span-5 bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
-            <h2 className="text-lg font-semibold text-stone-100">
-              1. Select Bake Day Quantities
-            </h2>
+        {statusMsg && (
+          <div className="print:hidden p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-800 text-emerald-300 text-sm">
+            {statusMsg}
+          </div>
+        )}
 
-            {loading ? (
-              <p className="text-sm text-stone-400">Loading saved formulas...</p>
-            ) : formulas.length === 0 ? (
-              <p className="text-sm text-stone-400">
-                No saved formulas found yet. Go back to the Formula Bench and save at least one formula first.
-              </p>
-            ) : (
-              <div className="space-y-3">
-                {formulas.map((f) => {
-                  const input = skuInputs[f.id] ?? {
-                    targetUnits: 0,
-                    unitWeightGrams: 900,
-                  };
-                  return (
-                    <div
-                      key={f.id}
-                      className="p-3 rounded-lg bg-stone-950 border border-stone-800 space-y-2"
+        {loading ? (
+          <div className="p-8 rounded-xl bg-stone-900 border border-stone-800 text-sm text-stone-400">
+            Loading formulas, SKUs, sub-recipes, and saved bake days...
+          </div>
+        ) : (
+          <>
+            {/* Section 1: Bake Day Controls & Shop Temps */}
+            <section className="print:hidden bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-end justify-between gap-4 border-b border-stone-800 pb-4">
+                <div className="flex flex-wrap items-end gap-4">
+                  <div className="w-56">
+                    <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
+                      Saved Bake Days
+                    </label>
+                    <select
+                      value={activeBakeDayId ?? ''}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          handleSelectSavedDay(e.target.value);
+                        } else {
+                          handleStartNewBakeDay();
+                        }
+                      }}
+                      disabled={loadingDay}
+                      className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
                     >
-                      <div className="font-medium text-stone-100">
-                        {f.name_en}
-                      </div>
-                      <div className="grid grid-cols-2 gap-3">
-                        <div>
-                          <label className="block text-xs text-stone-400 mb-1">
-                            Loaves / Units
-                          </label>
-                          <input
-                            type="number"
-                            min={0}
-                            placeholder="0"
-                            value={input.targetUnits === 0 ? '' : input.targetUnits}
-                            onChange={(e) =>
-                              updateSkuInput(
-                                f.id,
-                                'targetUnits',
-                                Number(e.target.value)
-                              )
-                            }
-                            className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs text-stone-400 mb-1">
-                            Unit Weight (g)
-                          </label>
-                          <input
-                            type="number"
-                            min={1}
-                            placeholder="900"
-                            value={
-                              input.unitWeightGrams === 0
-                                ? ''
-                                : input.unitWeightGrams
-                            }
-                            onChange={(e) =>
-                              updateSkuInput(
-                                f.id,
-                                'unitWeightGrams',
-                                Number(e.target.value)
-                              )
-                            }
-                            className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+                      <option value="">-- New Unsaved Bake Day --</option>
+                      {savedBakeDays.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.bakeDate}
+                          {d.status ? ` (${d.status})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-          {/* Right Column: Levain Build, Mixer Splits & Master Pull */}
-          <section className="lg:col-span-7 space-y-6">
-            {/* Overnight Levain Build */}
-            <div className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-lg font-semibold text-amber-400">
-                  2. Overnight Levain Build (100% Hyd · 20% Seed)
+                  <div className="w-40">
+                    <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
+                      Bake Date
+                    </label>
+                    <input
+                      type="date"
+                      value={bakeDate}
+                      onChange={(e) => {
+                        setBakeDate(e.target.value);
+                        setHasUnsaved(true);
+                      }}
+                      className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-stone-300 pb-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={groupBowlsByBranch}
+                    onChange={(e) => {
+                      setGroupBowlsByBranch(e.target.checked);
+                      setHasUnsaved(true);
+                    }}
+                    className="accent-amber-500"
+                  />
+                  Split bowls separately by SKU branch
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                <div>
+                  <label className="block text-xs text-stone-400 mb-1">
+                    Ambient Temp
+                  </label>
+                  <DecimalInput
+                    suffix="°F"
+                    value={ambientTempF}
+                    onChange={(v) => {
+                      setAmbientTempF(v);
+                      setHasUnsaved(true);
+                    }}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-stone-400 mb-1">
+                    Flour Temp
+                  </label>
+                  <DecimalInput
+                    suffix="°F"
+                    value={flourTempF}
+                    onChange={(v) => {
+                      setFlourTempF(v);
+                      setHasUnsaved(true);
+                    }}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-stone-400 mb-1">
+                    Tap Water Temp
+                  </label>
+                  <DecimalInput
+                    suffix="°F"
+                    value={tapWaterTempF}
+                    onChange={(v) => {
+                      setTapWaterTempF(v);
+                      setHasUnsaved(true);
+                    }}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-stone-400 mb-1">
+                    Max Mixer Cap.
+                  </label>
+                  <DecimalInput
+                    min={1}
+                    suffix="kg"
+                    value={maxMixerKg}
+                    onChange={setMaxMixerKg}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-stone-400 mb-1">
+                    Mixer Friction
+                  </label>
+                  <DecimalInput
+                    suffix="°F"
+                    value={frictionFactorF}
+                    onChange={setFrictionFactorF}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-stone-400 mb-1">
+                    Levain Buffer
+                  </label>
+                  <DecimalInput
+                    suffix="%"
+                    value={levainBufferPct}
+                    onChange={setLevainBufferPct}
+                  />
+                </div>
+              </div>
+
+              {mixers.length > 0 && (
+                <div className="flex items-center gap-2 text-xs text-stone-400">
+                  <span>Load Equipment Profile:</span>
+                  <select
+                    value={selectedMixerId}
+                    onChange={(e) => {
+                      const id = e.target.value;
+                      setSelectedMixerId(id);
+                      const m = mixers.find((x) => x.id === id);
+                      if (m) {
+                        setMaxMixerKg(m.maxBowlCapacityKg);
+                        setFrictionFactorF(m.defaultFrictionFactorF);
+                      }
+                    }}
+                    className="rounded bg-stone-950 border border-stone-700 px-2 py-1 text-xs text-stone-200"
+                  >
+                    {mixers.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({m.maxBowlCapacityKg}kg · Friction{' '}
+                        {m.defaultFrictionFactorF}°F)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </section>
+
+            {/* Section 2: Production Quantities Matrix */}
+            <section className="print:hidden bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-lg font-semibold text-stone-100">
+                  1. Production Schedule (Retail Par + Wholesale)
                 </h2>
                 <span className="text-xs text-stone-400">
-                  Includes +{plan.levainBuild.bufferPercent}% buffer
+                  {plan.totalUnits.toLocaleString()} units ({plan.totalRetailUnits}{' '}
+                  retail · {plan.totalWholesaleUnits} wholesale) ·{' '}
+                  <span className="text-amber-300 font-semibold">
+                    {formatWeight(plan.totalDoughWeightG)} dough
+                  </span>{' '}
+                  across {plan.totalBowls} bowl{plan.totalBowls === 1 ? '' : 's'}
                 </span>
               </div>
 
-              {plan.levainBuild.requiredGrams === 0 ? (
+              {skus.length === 0 ? (
                 <p className="text-sm text-stone-400">
-                  Enter unit counts for any levain-based formula to calculate your overnight build.
-                </p>
-              ) : (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div className="p-3 rounded-lg bg-stone-950 border border-stone-800">
-                    <div className="text-xs text-stone-400">Total Build</div>
-                    <div className="text-lg font-bold text-amber-400">
-                      {formatWeight(plan.levainBuild.totalBuildGrams)}
-                    </div>
-                  </div>
-                  <div className="p-3 rounded-lg bg-stone-950 border border-stone-800">
-                    <div className="text-xs text-stone-400">Flour</div>
-                    <div className="text-lg font-semibold text-stone-100">
-                      {formatWeight(plan.levainBuild.flourGrams)}
-                    </div>
-                  </div>
-                  <div className="p-3 rounded-lg bg-stone-950 border border-stone-800">
-                    <div className="text-xs text-stone-400">Water</div>
-                    <div className="text-lg font-semibold text-stone-100">
-                      {formatWeight(plan.levainBuild.waterGrams)}
-                    </div>
-                  </div>
-                  <div className="p-3 rounded-lg bg-stone-950 border border-stone-800">
-                    <div className="text-xs text-stone-400">Ripe Seed</div>
-                    <div className="text-lg font-semibold text-stone-100">
-                      {formatWeight(plan.levainBuild.seedGrams)}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Mixer Bowl Splits */}
-            <div className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-3">
-              <h2 className="text-lg font-semibold text-stone-100">
-                3. Mixer Batch Splits
-              </h2>
-              {plan.skuSummaries.length === 0 ? (
-                <p className="text-sm text-stone-400">
-                  Enter at least one unit count to see mixer splits.
+                  No formulas or SKUs found yet. Save a formula on the Formula Bench first.
                 </p>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-sm text-left">
                     <thead className="text-xs uppercase text-stone-400 border-b border-stone-800">
                       <tr>
-                        <th className="py-2 pr-3">Formula</th>
-                        <th className="py-2 px-3">Units</th>
-                        <th className="py-2 px-3">Total Dough</th>
-                        <th className="py-2 pl-3">Mixer Split</th>
+                        <th className="py-2 pr-3">SKU</th>
+                        <th className="py-2 px-3">Mother Dough</th>
+                        <th className="py-2 px-3 text-right">Raw Wt</th>
+                        <th className="py-2 px-3 w-32">Retail Par</th>
+                        <th className="py-2 px-3 w-32">Wholesale</th>
+                        <th className="py-2 px-3 text-right">Total Units</th>
+                        <th className="py-2 pl-3 text-right">Base Dough</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-stone-800">
-                      {plan.skuSummaries.map((sku) => (
-                        <tr key={sku.formulaId}>
-                          <td className="py-2.5 pr-3 font-medium text-stone-100">
-                            {sku.formulaName}
-                          </td>
-                          <td className="py-2.5 px-3 text-stone-300">
-                            {sku.targetUnits}
-                          </td>
-                          <td className="py-2.5 px-3 text-stone-300">
-                            {formatWeight(sku.totalDoughGrams)}
-                          </td>
-                          <td className="py-2.5 pl-3 text-amber-300 font-medium">
-                            {sku.mixerBatches} × {formatWeight(sku.gramsPerBatch)}
-                          </td>
-                        </tr>
-                      ))}
+                      {skus.map((sku) => {
+                        const q = qtyBySkuId[sku.id] ?? {
+                          retailPar: 0,
+                          wholesaleQty: 0,
+                        };
+                        const units = q.retailPar + q.wholesaleQty;
+                        const doughG =
+                          units > 0
+                            ? calculateSkuDoughRequirement(sku, units)
+                                .baseDoughRequiredG
+                            : 0;
+                        const md = formulasById[sku.motherDoughId];
+
+                        return (
+                          <tr key={sku.id} className="hover:bg-stone-950/40">
+                            <td className="py-2.5 pr-3 font-medium text-stone-100">
+                              {sku.nameEn}
+                              {sku.additions.length > 0 && (
+                                <span className="ml-2 text-[11px] px-1.5 py-0.5 rounded bg-stone-800 text-amber-300">
+                                  +{sku.additions.length} add
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-xs text-stone-400">
+                              {md?.nameEn ?? '—'}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono text-xs text-stone-400">
+                              {sku.unitRawWeightG}g
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <DecimalInput
+                                integerOnly
+                                value={q.retailPar}
+                                onChange={(v) =>
+                                  handleUpdateQty(sku.id, { retailPar: v })
+                                }
+                              />
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <DecimalInput
+                                integerOnly
+                                value={q.wholesaleQty}
+                                onChange={(v) =>
+                                  handleUpdateQty(sku.id, { wholesaleQty: v })
+                                }
+                              />
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-semibold text-stone-100">
+                              {units > 0 ? units : '—'}
+                            </td>
+                            <td className="py-2.5 pl-3 text-right font-mono text-amber-300">
+                              {doughG > 0 ? formatWeight(doughG) : '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
               )}
+            </section>
+
+            {/* Print Header */}
+            <div className="hidden print:block border-b-2 border-black pb-3 mb-4">
+              <h1 className="text-2xl font-black">
+                BenchOS Bake Day Plan · {bakeDate}
+              </h1>
+              <div className="text-xs mt-1">
+                {plan.totalUnits} units ({plan.totalRetailUnits} retail /{' '}
+                {plan.totalWholesaleUnits} wholesale) ·{' '}
+                {formatWeight(plan.totalDoughWeightG)} total dough ·{' '}
+                {plan.totalBowls} bowls · Ambient {ambientTempF}°F / Flour{' '}
+                {flourTempF}°F / Tap {tapWaterTempF}°F
+              </div>
             </div>
 
-            {/* Master Ingredient Pull */}
-            <div className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-3">
-              <h2 className="text-lg font-semibold text-stone-100">
-                4. Master Ingredient Pull
-              </h2>
-              {plan.masterPull.length === 0 ? (
-                <p className="text-sm text-stone-400">
-                  Your combined flour, water, salt, and inclusion weights will appear here.
-                </p>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm text-left">
-                    <thead className="text-xs uppercase text-stone-400 border-b border-stone-800">
-                      <tr>
-                        <th className="py-2 pr-3">Ingredient</th>
-                        <th className="py-2 px-3">Category</th>
-                        <th className="py-2 pl-3 text-right">Total Pull</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-stone-800">
-                      {plan.masterPull.map((item) => (
-                        <tr key={item.ingredientId}>
-                          <td className="py-2.5 pr-3 font-medium text-stone-100">
-                            {item.name}
-                          </td>
-                          <td className="py-2.5 px-3 capitalize text-stone-400">
-                            {item.category}
-                          </td>
-                          <td className="py-2.5 pl-3 text-right font-mono text-stone-100">
-                            {formatWeight(item.totalGrams)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+            {plan.totalUnits === 0 ? (
+              <div className="p-6 rounded-xl bg-stone-900 border border-stone-800 text-sm text-stone-400">
+                Enter Retail Par or Wholesale quantities above to generate your Overnight Levain Build, Master Ingredient Pull, and Live Bowl Checklists.
+              </div>
+            ) : (
+              <>
+                {/* Section 3: Overnight Levain Build */}
+                {plan.levainBuild && (
+                  <section className="bg-stone-900 border border-amber-500/40 rounded-xl p-5 space-y-3 print:bg-white print:border-2 print:border-black print:rounded-none">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="text-lg font-semibold text-amber-400 print:text-black">
+                        2. Overnight Levain Build (100% Hyd · 20% Seed · +
+                        {levainBufferPct}% Buffer)
+                      </h2>
+                      <span className="text-xs text-stone-400 print:text-neutral-700">
+                        Required by doughs:{' '}
+                        {formatWeight(plan.levainBuild.neededG)}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <div className="rounded-lg bg-stone-950 border border-stone-800 p-3 print:bg-white print:border-black">
+                        <div className="text-xs text-stone-400 print:text-neutral-600">
+                          Total Build
+                        </div>
+                        <div className="text-xl font-bold text-amber-300 print:text-black">
+                          {formatWeight(plan.levainBuild.totalBuildG)}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-stone-950 border border-stone-800 p-3 print:bg-white print:border-black">
+                        <div className="text-xs text-stone-400 print:text-neutral-600">
+                          Flour
+                        </div>
+                        <div className="text-xl font-bold">
+                          {formatWeight(plan.levainBuild.flourG)}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-stone-950 border border-stone-800 p-3 print:bg-white print:border-black">
+                        <div className="text-xs text-stone-400 print:text-neutral-600">
+                          Water
+                        </div>
+                        <div className="text-xl font-bold">
+                          {formatWeight(plan.levainBuild.waterG)}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-stone-950 border border-stone-800 p-3 print:bg-white print:border-black">
+                        <div className="text-xs text-stone-400 print:text-neutral-600">
+                          Ripe Seed
+                        </div>
+                        <div className="text-xl font-bold">
+                          {formatWeight(plan.levainBuild.seedG)}
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+                )}
+
+                {/* Section 4: Live Mixer Bowl Splits & Checklists */}
+                <section className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-lg font-semibold text-stone-100 print:text-black">
+                      3. Mixer Bowl Splits &amp; Live Checklists
+                    </h2>
+                    {!activeBakeDayId && (
+                      <span className="print:hidden text-xs text-amber-300">
+                        Tip: Click &ldquo;Save Bake Day&rdquo; above to sync checkboxes to Supabase.
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-5">
+                    {plan.bowlPlans.map((bp) => {
+                      const waterDiff = bp.requiredWaterTempF - tapWaterTempF;
+                      const waterHint =
+                        waterDiff < -3
+                          ? 'Needs ice / chilled water'
+                          : waterDiff > 3
+                          ? 'Needs warm water'
+                          : 'Close to tap temp';
+
+                      return (
+                        <div
+                          key={bp.groupKey}
+                          className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4 print:bg-white print:border-black print:rounded-none"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-stone-800 pb-3 print:border-black">
+                            <div>
+                              <h3 className="text-base font-bold text-stone-100 print:text-black">
+                                {bp.title}
+                              </h3>
+                              <p className="text-xs text-stone-400 print:text-neutral-700 mt-0.5">
+                                {bp.skuSummary}
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <span className="px-2.5 py-1 rounded bg-stone-950 border border-stone-800 print:bg-white print:border-black">
+                                Total:{' '}
+                                <strong className="text-amber-300 print:text-black">
+                                  {formatWeight(bp.totalDoughG)}
+                                </strong>
+                              </span>
+                              <span className="px-2.5 py-1 rounded bg-stone-950 border border-stone-800 print:bg-white print:border-black">
+                                <strong>{bp.bowlCount}</strong> bowl
+                                {bp.bowlCount === 1 ? '' : 's'} ×{' '}
+                                <strong>{formatWeight(bp.doughPerBowlG)}</strong>
+                              </span>
+                              <span className="px-2.5 py-1 rounded bg-stone-950 border border-stone-800 print:bg-white print:border-black">
+                                Target DDT {bp.targetDdtF}°F → Mix Water:{' '}
+                                <strong className="text-sky-300 print:text-black">
+                                  {bp.requiredWaterTempF}°F
+                                </strong>{' '}
+                                <span className="text-stone-400 print:text-neutral-700">
+                                  ({waterHint})
+                                </span>
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            {Array.from({ length: bp.bowlCount }).map(
+                              (_, idx) => {
+                                const bowlIndex = idx + 1;
+                                const checkedCount = bp.perBowlLines.filter(
+                                  (line) =>
+                                    checklists[
+                                      makeChecklistKey(
+                                        bp.motherDoughId,
+                                        bp.branchSkuId,
+                                        bowlIndex,
+                                        line.lineKey
+                                      )
+                                    ]?.checked
+                                ).length;
+
+                                const allDone =
+                                  bp.perBowlLines.length > 0 &&
+                                  checkedCount === bp.perBowlLines.length;
+
+                                return (
+                                  <div
+                                    key={bowlIndex}
+                                    className={`rounded-lg border p-4 space-y-2.5 print:bg-white print:border-black ${
+                                      allDone
+                                        ? 'bg-emerald-950/20 border-emerald-700'
+                                        : 'bg-stone-950 border-stone-800'
+                                    }`}
+                                  >
+                                    <div className="flex items-center justify-between border-b border-stone-800 pb-2 print:border-neutral-400">
+                                      <span className="text-sm font-bold text-stone-100 print:text-black">
+                                        Bowl {bowlIndex} of {bp.bowlCount} (
+                                        {formatWeight(bp.doughPerBowlG)})
+                                      </span>
+                                      <span
+                                        className={`text-xs font-mono ${
+                                          allDone
+                                            ? 'text-emerald-400 print:text-black'
+                                            : 'text-stone-400 print:text-neutral-700'
+                                        }`}
+                                      >
+                                        {checkedCount}/{bp.perBowlLines.length}{' '}
+                                        scaled
+                                      </span>
+                                    </div>
+
+                                    <div className="space-y-1.5">
+                                      {bp.perBowlLines.map((line) => {
+                                        const cKey = makeChecklistKey(
+                                          bp.motherDoughId,
+                                          bp.branchSkuId,
+                                          bowlIndex,
+                                          line.lineKey
+                                        );
+                                        const isChecked = Boolean(
+                                          checklists[cKey]?.checked
+                                        );
+
+                                        return (
+                                          <button
+                                            key={line.lineKey}
+                                            type="button"
+                                            onClick={() =>
+                                              handleToggleChecklist({
+                                                motherDoughId: bp.motherDoughId,
+                                                branchSkuId: bp.branchSkuId,
+                                                bowlIndex,
+                                                ingredientLineKey: line.lineKey,
+                                              })
+                                            }
+                                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-md border text-left transition cursor-pointer print:border-0 print:py-1 print:px-0 ${
+                                              isChecked
+                                                ? 'bg-emerald-950/40 border-emerald-800/70 text-stone-400 line-through print:bg-white print:text-neutral-500'
+                                                : 'bg-stone-900 border-stone-800 hover:border-amber-500/50 text-stone-100 print:bg-white print:text-black'
+                                            }`}
+                                          >
+                                            <span className="flex items-center gap-2.5 text-sm">
+                                              <span className="text-base leading-none">
+                                                {isChecked ? '☑' : '☐'}
+                                              </span>
+                                              <span>
+                                                {line.nameEn}
+                                                <span className="ml-1.5 text-[11px] text-stone-500 no-underline">
+                                                  ({formatStageLabel(line.stage)}
+                                                  )
+                                                </span>
+                                              </span>
+                                            </span>
+                                            <span className="font-mono font-bold text-sm text-amber-300 print:text-black">
+                                              {formatWeight(line.weightG)}
+                                            </span>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                );
+                              }
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {/* Section 5: Sub-Recipe Prep & Master Ingredient Pull */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  {/* Sub-Recipes & Additions Pull */}
+                  {(plan.subRecipePull.length > 0 ||
+                    plan.rawAdditionsPull.length > 0) && (
+                    <section className="lg:col-span-5 bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4 print:bg-white print:border-black print:rounded-none">
+                      <h2 className="text-lg font-semibold text-stone-100 print:text-black">
+                        4. Sub-Recipe &amp; Additions Prep Pull
+                      </h2>
+
+                      {plan.subRecipePull.length > 0 && (
+                        <div className="space-y-2">
+                          <h3 className="text-xs uppercase tracking-wider text-amber-400 print:text-black font-bold">
+                            Sub-Recipes Needed
+                          </h3>
+                          <div className="divide-y divide-stone-800 print:divide-neutral-300">
+                            {plan.subRecipePull.map((sr) => (
+                              <div
+                                key={sr.subRecipeId}
+                                className="py-2 flex items-center justify-between gap-2 text-sm"
+                              >
+                                <div>
+                                  <div className="font-medium">{sr.nameEn}</div>
+                                  <div className="text-xs text-stone-400 print:text-neutral-600">
+                                    {sr.prepOffsetDays > 0
+                                      ? `Prep Day -${sr.prepOffsetDays}`
+                                      : 'Bake Day'}{' '}
+                                    · {sr.batchesNeeded.toFixed(2)}× batch
+                                  </div>
+                                </div>
+                                <div className="font-mono font-bold text-amber-300 print:text-black">
+                                  {formatWeight(sr.totalWeightG)}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {plan.rawAdditionsPull.length > 0 && (
+                        <div className="space-y-2">
+                          <h3 className="text-xs uppercase tracking-wider text-stone-400 print:text-black font-bold">
+                            Direct Fold-Ins / Toppings
+                          </h3>
+                          <div className="divide-y divide-stone-800 print:divide-neutral-300">
+                            {plan.rawAdditionsPull.map((ra) => (
+                              <div
+                                key={ra.key}
+                                className="py-2 flex items-center justify-between gap-2 text-sm"
+                              >
+                                <div>
+                                  <div className="font-medium">{ra.nameEn}</div>
+                                  <div className="text-xs text-stone-400 print:text-neutral-600">
+                                    {formatStageLabel(ra.stage)} ·{' '}
+                                    {ra.prepOffsetDays > 0
+                                      ? `Day -${ra.prepOffsetDays}`
+                                      : 'Bake Day'}
+                                  </div>
+                                </div>
+                                <div className="font-mono font-bold">
+                                  {formatWeight(ra.totalWeightG)}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </section>
+                  )}
+
+                  {/* Master Ingredient Pull */}
+                  <section
+                    className={`${
+                      plan.subRecipePull.length > 0 ||
+                      plan.rawAdditionsPull.length > 0
+                        ? 'lg:col-span-7'
+                        : 'lg:col-span-12'
+                    } bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-3 print:bg-white print:border-black print:rounded-none`}
+                  >
+                    <h2 className="text-lg font-semibold text-stone-100 print:text-black">
+                      Master Ingredient Pull (All Doughs + Sub-Recipes + Additions)
+                    </h2>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="text-xs uppercase text-stone-400 border-b border-stone-800 print:text-black print:border-black">
+                          <tr>
+                            <th className="py-2 pr-3">Ingredient</th>
+                            <th className="py-2 px-3">Storage Zone</th>
+                            <th className="py-2 pl-3 text-right">
+                              Total Required
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-stone-800 print:divide-neutral-300">
+                          {plan.masterPull.map((item) => (
+                            <tr key={item.ingredientId}>
+                              <td className="py-2 pr-3 font-medium">
+                                {item.nameEn}
+                              </td>
+                              <td className="py-2 px-3 text-xs text-stone-400 print:text-neutral-600">
+                                {formatZoneLabel(item.storageZone)}
+                              </td>
+                              <td className="py-2 pl-3 text-right font-mono font-bold text-amber-300 print:text-black">
+                                {formatWeight(item.totalWeightG)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
                 </div>
-              )}
-            </div>
-          </section>
-        </div>
+              </>
+            )}
+          </>
+        )}
       </div>
     </main>
   );
