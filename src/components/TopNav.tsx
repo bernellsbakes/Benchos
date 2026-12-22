@@ -6,6 +6,7 @@ import { usePathname } from 'next/navigation';
 const NAV_ITEMS = [
   { href: '/', label: 'Formula Bench' },
   { href: '/planner', label: 'Bake Day Planner' },
+  { href: '/costing', label: 'Costing & Margins' },
 ];
 
 export default function TopNav() {
@@ -17,7 +18,7 @@ export default function TopNav() {
 
   return (
     <nav className="print:hidden sticky top-0 z-50 border-b border-stone-800 bg-stone-950/95 backdrop-blur">
-      <div className="max-w-6xl mx-auto px-4 md:px-8 h-14 flex items-center justify-between gap-4">
+      <div className="max-w-6xl mx-auto px-4 md:px-8 py-2.5 min-h-14 flex flex-wrap items-center justify-between gap-3">
         <Link
           href="/"
           className="text-base font-bold tracking-tight text-amber-400"
@@ -25,7 +26,7 @@ export default function TopNav() {
           BenchOS
         </Link>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {NAV_ITEMS.map((item) => {
             const isActive = pathname === item.href;
             return (

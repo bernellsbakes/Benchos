@@ -1,0 +1,1696 @@
+'use client';
+
+import { useEffect, useMemo, useState } from 'react';
+import { createClient } from '@/lib/supabase/client';
+import {
+  BakeryFinancialConfig,
+  calculateBakeDayPnL,
+  normalizeCostPerKg,
+} from '@/lib/math/costing';
+import {
+  CostInputMode,
+  FormulaStage,
+  IngredientCostRecord,
+  IngredientRecord,
+  KG_PER_50LB_BAG,
+  MotherDoughLineRecord,
+  MotherDoughRecord,
+  SkuFinancialRecord,
+  SkuRecord,
+  StorageZone,
+  roundTo,
+} from '@/lib/math/types';
+
+interface IngredientCostDraft {
+  priceInput: number;
+  costInputMode: CostInputMode;
+  supplierName: string;
+}
+
+interface EditableSkuItem {
+  id: string;
+  motherDoughId: string;
+  nameEn: string;
+  isDraft: boolean;
+  ovenUnitsPerLoad: number;
+  rackUnitsPerPan: number;
+  isScrapSink: boolean;
+  unitsPerPaton: number | null;
+}
+
+interface SkuFinancialDraft {
+  unitRawWeightG: number;
+  bakeLossPct: number;
+  retailPrice: number;
+  wholesalePrice: number;
+  packagingCostPerUnit: number;
+  handsOnLaborMinsPerBatch: number;
+  laborBatchBasisUnits: number;
+  plannedRetailUnits: number;
+  plannedWholesaleUnits: number;
+}
+
+interface SavedVolumes {
+  plannedRetailUnits: number;
+  plannedWholesaleUnits: number;
+}
+
+const DEFAULT_CONFIG: BakeryFinancialConfig = {
+  dailyFixedOverhead: 0,
+  defaultBakerHourlyWage: 22,
+  payrollBurdenPct: 15,
+  wholesaleTierDiscountPct: 0,
+};
+
+const DEFAULT_SKU_DRAFT: SkuFinancialDraft = {
+  unitRawWeightG: 900,
+  bakeLossPct: 0,
+  retailPrice: 0,
+  wholesalePrice: 0,
+  packagingCostPerUnit: 0,
+  handsOnLaborMinsPerBatch: 0,
+  laborBatchBasisUnits: 1,
+  plannedRetailUnits: 0,
+  plannedWholesaleUnits: 0,
+};
+
+function normalizeStorageZone(zone: string | null | undefined): StorageZone {
+  if (
+    zone === 'dry_flours' ||
+    zone === 'cold_dairy_eggs' ||
+    zone === 'inclusions_pantry'
+  ) {
+    return zone;
+  }
+  return 'inclusions_pantry';
+}
+
+function normalizeStage(stage: string | null | undefined): FormulaStage {
+  if (
+    stage === 'levain' ||
+    stage === 'base_mix' ||
+    stage === 'tourage_butter'
+  ) {
+    return stage;
+  }
+  return 'base_mix';
+}
+
+function normalizeCostMode(mode: string | null | undefined): CostInputMode {
+  return mode === 'per_50lb_bag' ? 'per_50lb_bag' : 'per_kg';
+}
+
+function formatMoney(value: number, decimals = 2): string {
+  const safe = Number.isFinite(value) ? value : 0;
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  }).format(safe);
+}
+
+function formatPct(value: number): string {
+  const safe = Number.isFinite(value) ? value : 0;
+  return `${safe.toFixed(1)}%`;
+}
+
+function formatZoneLabel(zone: StorageZone): string {
+  if (zone === 'dry_flours') return 'Dry / Flours';
+  if (zone === 'cold_dairy_eggs') return 'Cold / Dairy & Eggs';
+  return 'Inclusions / Pantry';
+}
+
+function marginColorClass(marginPct: number, hasPrice: boolean): string {
+  if (!hasPrice) return 'text-stone-400';
+  if (marginPct < 0) return 'text-red-400';
+  if (marginPct < 20) return 'text-amber-300';
+  return 'text-emerald-400';
+}
+
+function getVolumeStorageKey(bakeryId: string): string {
+  return `benchos_costing_volumes_${bakeryId}`;
+}
+
+function readStoredVolumes(bakeryId: string): Record<string, SavedVolumes> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(getVolumeStorageKey(bakeryId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredVolumes(
+  bakeryId: string,
+  drafts: Record<string, SkuFinancialDraft>
+) {
+  if (typeof window === 'undefined') return;
+  try {
+    const payload: Record<string, SavedVolumes> = {};
+    for (const [key, val] of Object.entries(drafts)) {
+      payload[key] = {
+        plannedRetailUnits: val.plannedRetailUnits,
+        plannedWholesaleUnits: val.plannedWholesaleUnits,
+      };
+    }
+    window.localStorage.setItem(
+      getVolumeStorageKey(bakeryId),
+      JSON.stringify(payload)
+    );
+  } catch {
+    // Ignore localStorage quota or privacy-mode errors
+  }
+}
+
+function DecimalInput({
+  value,
+  onChange,
+  placeholder = '0',
+  min = 0,
+  integerOnly = false,
+  prefix,
+  suffix,
+}: {
+  value: number;
+  onChange: (val: number) => void;
+  placeholder?: string;
+  min?: number;
+  integerOnly?: boolean;
+  prefix?: string;
+  suffix?: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState('');
+
+  const displayValue = focused ? draft : value === 0 ? '' : String(value);
+
+  return (
+    <div className="relative">
+      {prefix && (
+        <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-stone-500">
+          {prefix}
+        </span>
+      )}
+      <input
+        type="text"
+        inputMode={integerOnly ? 'numeric' : 'decimal'}
+        placeholder={placeholder}
+        value={displayValue}
+        onFocus={() => {
+          setFocused(true);
+          setDraft(value === 0 ? '' : String(value));
+        }}
+        onBlur={() => {
+          setFocused(false);
+          const parsed = integerOnly ? parseInt(draft, 10) : parseFloat(draft);
+          if (Number.isFinite(parsed)) {
+            onChange(Math.max(min, parsed));
+          } else {
+            onChange(min);
+          }
+        }}
+        onChange={(e) => {
+          const raw = e.target.value;
+          const pattern = integerOnly ? /^\d*$/ : /^\d*\.?\d*$/;
+          if (raw === '' || pattern.test(raw)) {
+            setDraft(raw);
+            if (raw === '' || raw === '.') {
+              onChange(min);
+            } else {
+              const parsed = integerOnly ? parseInt(raw, 10) : parseFloat(raw);
+              if (Number.isFinite(parsed)) {
+                onChange(Math.max(min, parsed));
+              }
+            }
+          }
+        }}
+        className={`w-full rounded-md bg-stone-950 border border-stone-700 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500 ${
+          prefix ? 'pl-6' : 'pl-2.5'
+        } ${suffix ? 'pr-7' : 'pr-2.5'}`}
+      />
+      {suffix && (
+        <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-stone-500">
+          {suffix}
+        </span>
+      )}
+    </div>
+  );
+}
+
+export default function CostingPage() {
+  const supabase = useMemo(() => createClient(), []);
+
+  const [bakeryId, setBakeryId] = useState<string | null>(null);
+  const [ingredients, setIngredients] = useState<IngredientRecord[]>([]);
+  const [formulas, setFormulas] = useState<MotherDoughRecord[]>([]);
+  const [skuItems, setSkuItems] = useState<EditableSkuItem[]>([]);
+  const [config, setConfig] = useState<BakeryFinancialConfig>(DEFAULT_CONFIG);
+  const [ingredientCosts, setIngredientCosts] = useState<
+    Record<string, IngredientCostDraft>
+  >({});
+  const [skuDrafts, setSkuDrafts] = useState<Record<string, SkuFinancialDraft>>(
+    {}
+  );
+
+  const [ingredientSearch, setIngredientSearch] = useState('');
+  const [onlyUsedIngredients, setOnlyUsedIngredients] = useState(false);
+
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [hasUnsaved, setHasUnsaved] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadAll() {
+      setLoading(true);
+      setError(null);
+
+      try {
+        const { data: resolvedBakeryId, error: bakeryErr } = await supabase.rpc(
+          'ensure_user_bakery',
+          { default_name: 'My Bakery' }
+        );
+
+        if (!active) return;
+        if (bakeryErr || !resolvedBakeryId) {
+          throw new Error(
+            bakeryErr?.message ||
+              'Could not load your bakery workspace. Make sure you are signed in at /login.'
+          );
+        }
+
+        const activeBakeryId = String(resolvedBakeryId);
+        setBakeryId(activeBakeryId);
+
+        const [
+          ingRes,
+          doughRes,
+          settingsRes,
+          costsRes,
+          skusRes,
+          skuFinRes,
+        ] = await Promise.all([
+          supabase
+            .from('ingredients')
+            .select(
+              'id, name_en, storage_zone, is_flour, hydration_pct, allergens'
+            )
+            .eq('bakery_id', activeBakeryId)
+            .order('name_en', { ascending: true }),
+          supabase
+            .from('mother_doughs')
+            .select('id, name_en, target_ddt_f')
+            .eq('bakery_id', activeBakeryId)
+            .order('name_en', { ascending: true }),
+          supabase
+            .from('bakery_financial_settings')
+            .select(
+              'bakery_id, daily_fixed_overhead, default_baker_hourly_wage, payroll_burden_pct, wholesale_tier_discount_pct'
+            )
+            .eq('bakery_id', activeBakeryId)
+            .maybeSingle(),
+          supabase
+            .from('ingredient_costs')
+            .select(
+              'ingredient_id, cost_per_kg, cost_input_mode, supplier_name'
+            )
+            .eq('bakery_id', activeBakeryId),
+          supabase
+            .from('skus')
+            .select(
+              'id, mother_dough_id, name_en, unit_raw_weight_g, bake_loss_pct, units_per_paton, is_scrap_sink, oven_units_per_load, rack_units_per_pan, active'
+            )
+            .eq('bakery_id', activeBakeryId)
+            .order('name_en', { ascending: true }),
+          supabase
+            .from('sku_financials')
+            .select(
+              'sku_id, retail_price, wholesale_price, packaging_cost_per_unit, hands_on_labor_mins_per_batch, labor_batch_basis_units'
+            )
+            .eq('bakery_id', activeBakeryId),
+        ]);
+
+        if (!active) return;
+
+        const firstErr =
+          ingRes.error ||
+          doughRes.error ||
+          settingsRes.error ||
+          costsRes.error ||
+          skusRes.error ||
+          skuFinRes.error;
+
+        if (firstErr) {
+          throw new Error(firstErr.message);
+        }
+
+        const loadedIngredients: IngredientRecord[] = (ingRes.data ?? []).map(
+          (row) => {
+            const nameLower = String(row.name_en ?? '').toLowerCase();
+            return {
+              id: row.id,
+              nameEn: row.name_en,
+              storageZone: normalizeStorageZone(row.storage_zone),
+              isFlour: Boolean(row.is_flour),
+              hydrationPct: Number(row.hydration_pct ?? 0),
+              isWater: nameLower.includes('water'),
+              isLevain:
+                nameLower.includes('levain') || nameLower.includes('starter'),
+              allergens: Array.isArray(row.allergens) ? row.allergens : [],
+            };
+          }
+        );
+
+        const doughs = doughRes.data ?? [];
+        const linesByDough = new Map<string, MotherDoughLineRecord[]>();
+
+        if (doughs.length > 0) {
+          const doughIds = doughs.map((d) => d.id);
+          const { data: linesData, error: linesErr } = await supabase
+            .from('mother_dough_lines')
+            .select(
+              'mother_dough_id, bakers_pct, stage, sort_order, ingredients(id)'
+            )
+            .in('mother_dough_id', doughIds)
+            .order('sort_order', { ascending: true });
+
+          if (!active) return;
+          if (linesErr) throw new Error(linesErr.message);
+
+          for (const row of linesData ?? []) {
+            const ing = row.ingredients as unknown as { id: string } | null;
+            if (!ing) continue;
+            const list = linesByDough.get(row.mother_dough_id) ?? [];
+            list.push({
+              ingredientId: ing.id,
+              bakersPct: Number(row.bakers_pct ?? 0),
+              stage: normalizeStage(row.stage),
+              prepOffsetDays: 0,
+            });
+            linesByDough.set(row.mother_dough_id, list);
+          }
+        }
+
+        const loadedFormulas: MotherDoughRecord[] = doughs.map((d) => {
+          const lines = linesByDough.get(d.id) ?? [];
+          const hasLevainLine = lines.some((l) => l.stage === 'levain');
+          return {
+            id: d.id,
+            nameEn: d.name_en,
+            doughType: 'lean_bread',
+            targetDdtF: Number(d.target_ddt_f ?? 76),
+            usesLevain: hasLevainLine,
+            levainHydrationPct: 100,
+            levainSeedPct: 20,
+            levainScrapeBufferPct: 10,
+            roundUpWholePatons: false,
+            patonDoughWeightG: null,
+            patonButterWeightG: null,
+            trimScrapPct: 0,
+            lines,
+          };
+        });
+
+        const nextConfig: BakeryFinancialConfig = settingsRes.data
+          ? {
+              dailyFixedOverhead: Number(
+                settingsRes.data.daily_fixed_overhead ?? 0
+              ),
+              defaultBakerHourlyWage: Number(
+                settingsRes.data.default_baker_hourly_wage ?? 22
+              ),
+              payrollBurdenPct: Number(
+                settingsRes.data.payroll_burden_pct ?? 15
+              ),
+              wholesaleTierDiscountPct: Number(
+                settingsRes.data.wholesale_tier_discount_pct ?? 0
+              ),
+            }
+          : DEFAULT_CONFIG;
+
+        const nextCosts: Record<string, IngredientCostDraft> = {};
+        for (const ing of loadedIngredients) {
+          nextCosts[ing.id] = {
+            priceInput: 0,
+            costInputMode: 'per_kg',
+            supplierName: '',
+          };
+        }
+        for (const row of costsRes.data ?? []) {
+          const mode = normalizeCostMode(row.cost_input_mode);
+          const perKg = Number(row.cost_per_kg ?? 0);
+          const priceInput =
+            mode === 'per_50lb_bag'
+              ? roundTo(perKg * KG_PER_50LB_BAG, 2)
+              : roundTo(perKg, 4);
+          nextCosts[row.ingredient_id] = {
+            priceInput,
+            costInputMode: mode,
+            supplierName: String(row.supplier_name ?? ''),
+          };
+        }
+
+        const finBySkuId = new Map(
+          (skuFinRes.data ?? []).map((row) => [row.sku_id, row])
+        );
+        const storedVolumes = readStoredVolumes(activeBakeryId);
+
+        const activeSkus = (skusRes.data ?? []).filter(
+          (s) => s.active !== false
+        );
+        const doughIdsWithSkus = new Set(
+          activeSkus.map((s) => s.mother_dough_id)
+        );
+
+        const nextSkuItems: EditableSkuItem[] = [];
+        const nextSkuDrafts: Record<string, SkuFinancialDraft> = {};
+
+        for (const s of activeSkus) {
+          nextSkuItems.push({
+            id: s.id,
+            motherDoughId: s.mother_dough_id,
+            nameEn: s.name_en,
+            isDraft: false,
+            ovenUnitsPerLoad: Number(s.oven_units_per_load ?? 1),
+            rackUnitsPerPan: Number(s.rack_units_per_pan ?? 1),
+            isScrapSink: Boolean(s.is_scrap_sink),
+            unitsPerPaton:
+              s.units_per_paton != null ? Number(s.units_per_paton) : null,
+          });
+          const fin = finBySkuId.get(s.id);
+          const vol = storedVolumes[s.id];
+          nextSkuDrafts[s.id] = {
+            unitRawWeightG: Number(s.unit_raw_weight_g ?? 900),
+            bakeLossPct: Number(s.bake_loss_pct ?? 0),
+            retailPrice: Number(fin?.retail_price ?? 0),
+            wholesalePrice: Number(fin?.wholesale_price ?? 0),
+            packagingCostPerUnit: Number(fin?.packaging_cost_per_unit ?? 0),
+            handsOnLaborMinsPerBatch: Number(
+              fin?.hands_on_labor_mins_per_batch ?? 0
+            ),
+            laborBatchBasisUnits: Math.max(
+              1,
+              Math.round(Number(fin?.labor_batch_basis_units ?? 1))
+            ),
+            plannedRetailUnits: vol?.plannedRetailUnits ?? 0,
+            plannedWholesaleUnits: vol?.plannedWholesaleUnits ?? 0,
+          };
+        }
+
+        // Auto-create a ready-to-cost draft SKU for any saved mother dough that has no SKU row yet
+        for (const f of loadedFormulas) {
+          if (doughIdsWithSkus.has(f.id)) continue;
+          const draftId = `draft_dough_${f.id}`;
+          nextSkuItems.push({
+            id: draftId,
+            motherDoughId: f.id,
+            nameEn: f.nameEn,
+            isDraft: true,
+            ovenUnitsPerLoad: 1,
+            rackUnitsPerPan: 1,
+            isScrapSink: false,
+            unitsPerPaton: null,
+          });
+          const vol = storedVolumes[draftId];
+          nextSkuDrafts[draftId] = {
+            ...DEFAULT_SKU_DRAFT,
+            plannedRetailUnits: vol?.plannedRetailUnits ?? 0,
+            plannedWholesaleUnits: vol?.plannedWholesaleUnits ?? 0,
+          };
+        }
+
+        setIngredients(loadedIngredients);
+        setFormulas(loadedFormulas);
+        setSkuItems(nextSkuItems);
+        setConfig(nextConfig);
+        setIngredientCosts(nextCosts);
+        setSkuDrafts(nextSkuDrafts);
+        setHasUnsaved(false);
+      } catch (err) {
+        if (!active) return;
+        setError(
+          err instanceof Error ? err.message : 'Failed to load costing data.'
+        );
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+
+    loadAll();
+    return () => {
+      active = false;
+    };
+  }, [supabase]);
+
+  const ingredientsById = useMemo(() => {
+    const map: Record<string, IngredientRecord> = {};
+    for (const ing of ingredients) {
+      map[ing.id] = ing;
+    }
+    return map;
+  }, [ingredients]);
+
+  const formulasById = useMemo(() => {
+    const map: Record<string, MotherDoughRecord> = {};
+    for (const f of formulas) {
+      map[f.id] = f;
+    }
+    return map;
+  }, [formulas]);
+
+  const usedIngredientIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of formulas) {
+      for (const line of f.lines) {
+        set.add(line.ingredientId);
+      }
+    }
+    return set;
+  }, [formulas]);
+
+  const costsByIngredientId = useMemo(() => {
+    const map: Record<string, IngredientCostRecord> = {};
+    for (const ing of ingredients) {
+      const draft = ingredientCosts[ing.id] ?? {
+        priceInput: 0,
+        costInputMode: 'per_kg' as CostInputMode,
+        supplierName: '',
+      };
+      map[ing.id] = {
+        ingredientId: ing.id,
+        costInputMode: draft.costInputMode,
+        costPerKg: normalizeCostPerKg(draft.priceInput, draft.costInputMode),
+      };
+    }
+    return map;
+  }, [ingredients, ingredientCosts]);
+
+  const pnl = useMemo(() => {
+    const items = skuItems
+      .map((item) => {
+        const motherDough = formulasById[item.motherDoughId];
+        if (
+          !motherDough ||
+          motherDough.lines.length === 0 ||
+          !motherDough.lines.some((l) => l.bakersPct > 0)
+        ) {
+          return null;
+        }
+        const draft = skuDrafts[item.id] ?? DEFAULT_SKU_DRAFT;
+        const sku: SkuRecord = {
+          id: item.id,
+          motherDoughId: item.motherDoughId,
+          nameEn: item.nameEn,
+          unitRawWeightG: Math.max(1, draft.unitRawWeightG),
+          bakeLossPct: Math.max(0, draft.bakeLossPct),
+          unitsPerPaton: item.unitsPerPaton,
+          isScrapSink: item.isScrapSink,
+          ovenUnitsPerLoad: item.ovenUnitsPerLoad,
+          rackUnitsPerPan: item.rackUnitsPerPan,
+          additions: [],
+        };
+        const financial: SkuFinancialRecord = {
+          skuId: item.id,
+          retailPrice: Math.max(0, draft.retailPrice),
+          wholesalePrice: Math.max(0, draft.wholesalePrice),
+          packagingCostPerUnit: Math.max(0, draft.packagingCostPerUnit),
+          handsOnLaborMinsPerBatch: Math.max(
+            0,
+            draft.handsOnLaborMinsPerBatch
+          ),
+          laborBatchBasisUnits: Math.max(
+            1,
+            Math.round(draft.laborBatchBasisUnits)
+          ),
+        };
+        return {
+          sku,
+          motherDough,
+          financial,
+          retailUnits: Math.max(0, Math.round(draft.plannedRetailUnits)),
+          wholesaleUnits: Math.max(0, Math.round(draft.plannedWholesaleUnits)),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    return calculateBakeDayPnL({
+      items,
+      ingredientsById,
+      subRecipesById: {},
+      costsByIngredientId,
+      config,
+    });
+  }, [
+    skuItems,
+    formulasById,
+    skuDrafts,
+    ingredientsById,
+    costsByIngredientId,
+    config,
+  ]);
+
+  const breakdownBySkuId = useMemo(() => {
+    return new Map(pnl.skuBreakdowns.map((b) => [b.skuId, b]));
+  }, [pnl.skuBreakdowns]);
+
+  const filteredIngredients = useMemo(() => {
+    const q = ingredientSearch.trim().toLowerCase();
+    return ingredients.filter((ing) => {
+      if (onlyUsedIngredients && !usedIngredientIds.has(ing.id)) return false;
+      if (q && !ing.nameEn.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [ingredients, ingredientSearch, onlyUsedIngredients, usedIngredientIds]);
+
+  const updateConfig = (
+    field: keyof BakeryFinancialConfig,
+    value: number
+  ) => {
+    setConfig((prev) => ({ ...prev, [field]: value }));
+    setHasUnsaved(true);
+    setSaveMessage(null);
+  };
+
+  const updateIngredientCost = (
+    ingredientId: string,
+    patch: Partial<IngredientCostDraft>
+  ) => {
+    setIngredientCosts((prev) => ({
+      ...prev,
+      [ingredientId]: {
+        ...(prev[ingredientId] ?? {
+          priceInput: 0,
+          costInputMode: 'per_kg',
+          supplierName: '',
+        }),
+        ...patch,
+      },
+    }));
+    setHasUnsaved(true);
+    setSaveMessage(null);
+  };
+
+  const updateSkuDraft = (
+    skuId: string,
+    patch: Partial<SkuFinancialDraft>
+  ) => {
+    setSkuDrafts((prev) => {
+      const next = {
+        ...prev,
+        [skuId]: {
+          ...(prev[skuId] ?? DEFAULT_SKU_DRAFT),
+          ...patch,
+        },
+      };
+      if (
+        bakeryId &&
+        ('plannedRetailUnits' in patch || 'plannedWholesaleUnits' in patch)
+      ) {
+        writeStoredVolumes(bakeryId, next);
+      }
+      return next;
+    });
+    if (
+      !(
+        Object.keys(patch).every(
+          (k) => k === 'plannedRetailUnits' || k === 'plannedWholesaleUnits'
+        )
+      )
+    ) {
+      setHasUnsaved(true);
+      setSaveMessage(null);
+    }
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    setError(null);
+    setSaveMessage(null);
+
+    try {
+      let activeBakeryId = bakeryId;
+      if (!activeBakeryId) {
+        const { data: resolvedBakeryId, error: bakeryErr } = await supabase.rpc(
+          'ensure_user_bakery',
+          { default_name: 'My Bakery' }
+        );
+        if (bakeryErr || !resolvedBakeryId) {
+          throw new Error(
+            bakeryErr?.message ||
+              'Please sign in at /login before saving costing data.'
+          );
+        }
+        activeBakeryId = String(resolvedBakeryId);
+        setBakeryId(activeBakeryId);
+      }
+
+      const nowIso = new Date().toISOString();
+
+      // 1. Save bakery_financial_settings (safe update-or-insert)
+      const { data: existingSettings, error: settingsCheckErr } = await supabase
+        .from('bakery_financial_settings')
+        .select('bakery_id')
+        .eq('bakery_id', activeBakeryId)
+        .maybeSingle();
+
+      if (settingsCheckErr) throw new Error(settingsCheckErr.message);
+
+      if (existingSettings) {
+        const { error: settingsUpdErr } = await supabase
+          .from('bakery_financial_settings')
+          .update({
+            daily_fixed_overhead: config.dailyFixedOverhead,
+            default_baker_hourly_wage: config.defaultBakerHourlyWage,
+            payroll_burden_pct: config.payrollBurdenPct,
+            wholesale_tier_discount_pct: config.wholesaleTierDiscountPct,
+            updated_at: nowIso,
+          })
+          .eq('bakery_id', activeBakeryId);
+        if (settingsUpdErr) throw new Error(settingsUpdErr.message);
+      } else {
+        const { error: settingsInsErr } = await supabase
+          .from('bakery_financial_settings')
+          .insert({
+            bakery_id: activeBakeryId,
+            daily_fixed_overhead: config.dailyFixedOverhead,
+            default_baker_hourly_wage: config.defaultBakerHourlyWage,
+            payroll_burden_pct: config.payrollBurdenPct,
+            wholesale_tier_discount_pct: config.wholesaleTierDiscountPct,
+            updated_at: nowIso,
+          });
+        if (settingsInsErr) throw new Error(settingsInsErr.message);
+      }
+
+      // 2. Save ingredient_costs (safe update-or-insert)
+      const { data: existingCostRows, error: costCheckErr } = await supabase
+        .from('ingredient_costs')
+        .select('ingredient_id')
+        .eq('bakery_id', activeBakeryId);
+
+      if (costCheckErr) throw new Error(costCheckErr.message);
+
+      const existingCostIds = new Set(
+        (existingCostRows ?? []).map((r) => r.ingredient_id)
+      );
+
+      const costInserts: Array<{
+        bakery_id: string;
+        ingredient_id: string;
+        cost_per_kg: number;
+        cost_input_mode: CostInputMode;
+        supplier_name: string | null;
+        updated_at: string;
+      }> = [];
+      const costUpdates: Array<PromiseLike<{ error: { message: string } | null }>> = [];
+
+      for (const ing of ingredients) {
+        const draft = ingredientCosts[ing.id] ?? {
+          priceInput: 0,
+          costInputMode: 'per_kg' as CostInputMode,
+          supplierName: '',
+        };
+        const perKg = normalizeCostPerKg(draft.priceInput, draft.costInputMode);
+        const cleanSupplier = draft.supplierName.trim() || null;
+        const alreadyExists = existingCostIds.has(ing.id);
+
+        if (!alreadyExists && perKg === 0 && !cleanSupplier) {
+          continue;
+        }
+
+        if (alreadyExists) {
+          costUpdates.push(
+            supabase
+              .from('ingredient_costs')
+              .update({
+                cost_per_kg: perKg,
+                cost_input_mode: draft.costInputMode,
+                supplier_name: cleanSupplier,
+                updated_at: nowIso,
+              })
+              .eq('bakery_id', activeBakeryId)
+              .eq('ingredient_id', ing.id)
+          );
+        } else {
+          costInserts.push({
+            bakery_id: activeBakeryId,
+            ingredient_id: ing.id,
+            cost_per_kg: perKg,
+            cost_input_mode: draft.costInputMode,
+            supplier_name: cleanSupplier,
+            updated_at: nowIso,
+          });
+        }
+      }
+
+      if (costInserts.length > 0) {
+        const { error: costInsErr } = await supabase
+          .from('ingredient_costs')
+          .insert(costInserts);
+        if (costInsErr) throw new Error(costInsErr.message);
+      }
+
+      if (costUpdates.length > 0) {
+        const updateResults = await Promise.all(costUpdates);
+        const firstUpdErr = updateResults.find((r) => r.error)?.error;
+        if (firstUpdErr) throw new Error(firstUpdErr.message);
+      }
+
+      // 3. Save skus (insert new draft SKUs, update existing SKU weights)
+      const draftIdToRealId = new Map<string, string>();
+      const updatedSkuItems: EditableSkuItem[] = [];
+
+      for (const item of skuItems) {
+        const draft = skuDrafts[item.id] ?? DEFAULT_SKU_DRAFT;
+
+        if (item.isDraft) {
+          const { data: insertedSku, error: skuInsErr } = await supabase
+            .from('skus')
+            .insert({
+              bakery_id: activeBakeryId,
+              mother_dough_id: item.motherDoughId,
+              name_en: item.nameEn,
+              unit_raw_weight_g: Math.max(1, draft.unitRawWeightG),
+              bake_loss_pct: Math.max(0, draft.bakeLossPct),
+              is_scrap_sink: false,
+              oven_units_per_load: 1,
+              rack_units_per_pan: 1,
+              active: true,
+              updated_at: nowIso,
+            })
+            .select('id')
+            .single();
+
+          if (skuInsErr || !insertedSku) {
+            throw new Error(
+              skuInsErr?.message || `Failed to create SKU for ${item.nameEn}`
+            );
+          }
+
+          draftIdToRealId.set(item.id, insertedSku.id);
+          updatedSkuItems.push({
+            ...item,
+            id: insertedSku.id,
+            isDraft: false,
+          });
+        } else {
+          const { error: skuUpdErr } = await supabase
+            .from('skus')
+            .update({
+              unit_raw_weight_g: Math.max(1, draft.unitRawWeightG),
+              bake_loss_pct: Math.max(0, draft.bakeLossPct),
+              updated_at: nowIso,
+            })
+            .eq('id', item.id)
+            .eq('bakery_id', activeBakeryId);
+
+          if (skuUpdErr) throw new Error(skuUpdErr.message);
+          updatedSkuItems.push(item);
+        }
+      }
+
+      // 4. Save sku_financials (safe update-or-insert)
+      const { data: existingFinRows, error: finCheckErr } = await supabase
+        .from('sku_financials')
+        .select('sku_id')
+        .eq('bakery_id', activeBakeryId);
+
+      if (finCheckErr) throw new Error(finCheckErr.message);
+
+      const existingFinIds = new Set(
+        (existingFinRows ?? []).map((r) => r.sku_id)
+      );
+
+      const finInserts: Array<{
+        sku_id: string;
+        bakery_id: string;
+        retail_price: number;
+        wholesale_price: number;
+        packaging_cost_per_unit: number;
+        hands_on_labor_mins_per_batch: number;
+        labor_batch_basis_units: number;
+        updated_at: string;
+      }> = [];
+      const finUpdates: Array<PromiseLike<{ error: { message: string } | null }>> = [];
+
+      const nextSkuDrafts: Record<string, SkuFinancialDraft> = {};
+
+      for (const oldItem of skuItems) {
+        const draft = skuDrafts[oldItem.id] ?? DEFAULT_SKU_DRAFT;
+        const realSkuId = draftIdToRealId.get(oldItem.id) ?? oldItem.id;
+        nextSkuDrafts[realSkuId] = draft;
+
+        const payload = {
+          retail_price: Math.max(0, draft.retailPrice),
+          wholesale_price: Math.max(0, draft.wholesalePrice),
+          packaging_cost_per_unit: Math.max(0, draft.packagingCostPerUnit),
+          hands_on_labor_mins_per_batch: Math.max(
+            0,
+            draft.handsOnLaborMinsPerBatch
+          ),
+          labor_batch_basis_units: Math.max(
+            1,
+            Math.round(draft.laborBatchBasisUnits)
+          ),
+          updated_at: nowIso,
+        };
+
+        if (existingFinIds.has(realSkuId)) {
+          finUpdates.push(
+            supabase
+              .from('sku_financials')
+              .update(payload)
+              .eq('bakery_id', activeBakeryId)
+              .eq('sku_id', realSkuId)
+          );
+        } else {
+          finInserts.push({
+            sku_id: realSkuId,
+            bakery_id: activeBakeryId,
+            ...payload,
+          });
+        }
+      }
+
+      if (finInserts.length > 0) {
+        const { error: finInsErr } = await supabase
+          .from('sku_financials')
+          .insert(finInserts);
+        if (finInsErr) throw new Error(finInsErr.message);
+      }
+
+      if (finUpdates.length > 0) {
+        const finUpdResults = await Promise.all(finUpdates);
+        const firstFinUpdErr = finUpdResults.find((r) => r.error)?.error;
+        if (firstFinUpdErr) throw new Error(firstFinUpdErr.message);
+      }
+
+      setSkuItems(updatedSkuItems);
+      setSkuDrafts(nextSkuDrafts);
+      writeStoredVolumes(activeBakeryId, nextSkuDrafts);
+
+      setHasUnsaved(false);
+      setSaveMessage(
+        `Saved at ${new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+        })}`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to save costing data.'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const breakEvenBarPct = Math.max(0, Math.min(100, pnl.overheadBreakEvenPct));
+
+  return (
+    <main className="min-h-screen bg-stone-950 text-stone-100 p-4 md:p-8">
+      <div className="max-w-6xl mx-auto space-y-6">
+        {/* Header */}
+        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-800 pb-4">
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight text-amber-400">
+              BenchOS · Costing &amp; Margins
+            </h1>
+            <p className="text-sm text-stone-400">
+              Track ingredient costs, per-unit retail &amp; wholesale margins, and daily P&amp;L break-even.
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            {saveMessage && !hasUnsaved && (
+              <span className="text-xs text-emerald-400">{saveMessage}</span>
+            )}
+            {hasUnsaved && (
+              <span className="text-xs text-amber-300">Unsaved changes</span>
+            )}
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={loading || saving}
+              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 transition cursor-pointer"
+            >
+              {saving ? 'Saving...' : 'Save Costing Data'}
+            </button>
+          </div>
+        </header>
+
+        {error && (
+          <div className="p-4 rounded-xl bg-red-950/60 border border-red-800 text-red-200 text-sm space-y-1">
+            <div className="font-semibold">Error</div>
+            <div>{error}</div>
+          </div>
+        )}
+
+        {loading ? (
+          <div className="p-8 rounded-xl bg-stone-900 border border-stone-800 text-sm text-stone-400">
+            Loading formulas, ingredients, and saved costing settings...
+          </div>
+        ) : (
+          <>
+            {/* Section 1: Bakery Financial Settings */}
+            <section className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-lg font-semibold text-stone-100">
+                  1. Daily Overhead &amp; Labor Settings
+                </h2>
+                <span className="text-xs text-stone-400">
+                  Burdened baker rate:{' '}
+                  <span className="text-amber-300 font-medium">
+                    {formatMoney(
+                      config.defaultBakerHourlyWage *
+                        (1 + config.payrollBurdenPct / 100)
+                    )}
+                    /hr
+                  </span>
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
+                <div>
+                  <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
+                    Daily Fixed Overhead
+                  </label>
+                  <DecimalInput
+                    prefix="$"
+                    value={config.dailyFixedOverhead}
+                    onChange={(v) => updateConfig('dailyFixedOverhead', v)}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
+                    Baker Hourly Wage
+                  </label>
+                  <DecimalInput
+                    prefix="$"
+                    placeholder="22"
+                    value={config.defaultBakerHourlyWage}
+                    onChange={(v) => updateConfig('defaultBakerHourlyWage', v)}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
+                    Payroll Burden
+                  </label>
+                  <DecimalInput
+                    suffix="%"
+                    placeholder="15"
+                    value={config.payrollBurdenPct}
+                    onChange={(v) => updateConfig('payrollBurdenPct', v)}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
+                    Wholesale Discount
+                  </label>
+                  <DecimalInput
+                    suffix="%"
+                    value={config.wholesaleTierDiscountPct}
+                    onChange={(v) =>
+                      updateConfig('wholesaleTierDiscountPct', v)
+                    }
+                  />
+                </div>
+              </div>
+            </section>
+
+            {/* Section 2: Daily P&L & Overhead Break-Even */}
+            <section className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-lg font-semibold text-amber-400">
+                  2. Daily P&amp;L &amp; Overhead Break-Even
+                </h2>
+                <span className="text-xs text-stone-400">
+                  {pnl.totalUnits.toLocaleString()} total units (
+                  {pnl.retailUnits.toLocaleString()} retail ·{' '}
+                  {pnl.wholesaleUnits.toLocaleString()} wholesale)
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="rounded-lg bg-stone-950 border border-stone-800 p-3.5">
+                  <div className="text-xs uppercase tracking-wider text-stone-400">
+                    Total Revenue
+                  </div>
+                  <div className="text-2xl font-bold text-stone-100 mt-0.5">
+                    {formatMoney(pnl.totalRevenue)}
+                  </div>
+                  <div className="text-xs text-stone-500 mt-1">
+                    R: {formatMoney(pnl.retailRevenue)} · WS Net:{' '}
+                    {formatMoney(pnl.wholesaleNetRevenue)}
+                  </div>
+                </div>
+
+                <div className="rounded-lg bg-stone-950 border border-stone-800 p-3.5">
+                  <div className="text-xs uppercase tracking-wider text-stone-400">
+                    Variable COGS
+                  </div>
+                  <div className="text-2xl font-bold text-stone-100 mt-0.5">
+                    {formatMoney(pnl.totalVariableCogs)}
+                  </div>
+                  <div className="text-xs text-stone-500 mt-1">
+                    Ing {formatMoney(pnl.totalIngredientCost)} · Pack{' '}
+                    {formatMoney(pnl.totalPackagingCost)} · Lab{' '}
+                    {formatMoney(pnl.totalLaborCost)}
+                  </div>
+                </div>
+
+                <div className="rounded-lg bg-stone-950 border border-stone-800 p-3.5">
+                  <div className="text-xs uppercase tracking-wider text-stone-400">
+                    Gross Contribution
+                  </div>
+                  <div className="text-2xl font-bold text-stone-100 mt-0.5">
+                    {formatMoney(pnl.grossContributionDollars)}
+                  </div>
+                  <div className="text-xs text-stone-500 mt-1">
+                    {formatPct(pnl.grossContributionMarginPct)} contribution margin
+                  </div>
+                </div>
+
+                <div className="rounded-lg bg-stone-950 border border-stone-800 p-3.5">
+                  <div className="text-xs uppercase tracking-wider text-stone-400">
+                    Net Operating Profit
+                  </div>
+                  <div
+                    className={`text-2xl font-bold mt-0.5 ${
+                      pnl.netOperatingProfit >= 0
+                        ? 'text-emerald-400'
+                        : 'text-red-400'
+                    }`}
+                  >
+                    {formatMoney(pnl.netOperatingProfit)}
+                  </div>
+                  <div className="text-xs text-stone-500 mt-1">
+                    After {formatMoney(pnl.dailyFixedOverhead)} overhead
+                  </div>
+                </div>
+              </div>
+
+              {/* Overhead Break-Even Bar */}
+              <div className="space-y-1.5 pt-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-stone-400">
+                    Fixed Overhead Coverage
+                  </span>
+                  <span
+                    className={
+                      config.dailyFixedOverhead <= 0
+                        ? 'text-stone-400'
+                        : pnl.overheadBreakEvenPct >= 100
+                        ? 'text-emerald-400 font-semibold'
+                        : 'text-amber-300 font-semibold'
+                    }
+                  >
+                    {config.dailyFixedOverhead <= 0
+                      ? 'Set daily overhead above to track break-even'
+                      : `${formatPct(pnl.overheadBreakEvenPct)} covered`}
+                  </span>
+                </div>
+                <div className="h-2.5 w-full rounded-full bg-stone-950 border border-stone-800 overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${
+                      pnl.overheadBreakEvenPct >= 100
+                        ? 'bg-emerald-500'
+                        : 'bg-amber-500'
+                    }`}
+                    style={{
+                      width: `${
+                        config.dailyFixedOverhead <= 0 ? 0 : breakEvenBarPct
+                      }%`,
+                    }}
+                  />
+                </div>
+                {pnl.wholesaleDiscountAmount > 0 && (
+                  <p className="text-xs text-stone-500">
+                    Wholesale tier discount applied:{' '}
+                    {formatMoney(pnl.wholesaleDiscountAmount)} off{' '}
+                    {formatMoney(pnl.wholesaleGrossRevenue)} gross wholesale.
+                  </p>
+                )}
+              </div>
+            </section>
+
+            {/* Section 3: Ingredient Unit Costs */}
+            <section className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="text-lg font-semibold text-stone-100">
+                  3. Ingredient Unit Costs
+                </h2>
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="flex items-center gap-1.5 text-xs text-stone-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={onlyUsedIngredients}
+                      onChange={(e) => setOnlyUsedIngredients(e.target.checked)}
+                      className="rounded border-stone-600 accent-amber-500"
+                    />
+                    Only used in formulas
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Filter ingredients..."
+                    value={ingredientSearch}
+                    onChange={(e) => setIngredientSearch(e.target.value)}
+                    className="rounded-md bg-stone-950 border border-stone-700 px-3 py-1.5 text-xs text-stone-100 focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+              </div>
+
+              {filteredIngredients.length === 0 ? (
+                <p className="text-sm text-stone-400">
+                  No matching ingredients found.
+                </p>
+              ) : (
+                <div className="overflow-x-auto max-h-96 overflow-y-auto border border-stone-800 rounded-lg">
+                  <table className="w-full text-sm text-left">
+                    <thead className="sticky top-0 bg-stone-950 text-xs uppercase text-stone-400 border-b border-stone-800">
+                      <tr>
+                        <th className="py-2.5 px-3">Ingredient</th>
+                        <th className="py-2.5 px-3">Zone</th>
+                        <th className="py-2.5 px-3">Supplier</th>
+                        <th className="py-2.5 px-3">Input Basis</th>
+                        <th className="py-2.5 px-3 w-36">Price Paid</th>
+                        <th className="py-2.5 px-3 text-right">
+                          Normalized / kg
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-800">
+                      {filteredIngredients.map((ing) => {
+                        const draft = ingredientCosts[ing.id] ?? {
+                          priceInput: 0,
+                          costInputMode: 'per_kg' as CostInputMode,
+                          supplierName: '',
+                        };
+                        const normalized = normalizeCostPerKg(
+                          draft.priceInput,
+                          draft.costInputMode
+                        );
+                        return (
+                          <tr key={ing.id} className="hover:bg-stone-950/50">
+                            <td className="py-2 px-3 font-medium text-stone-100">
+                              {ing.nameEn}
+                            </td>
+                            <td className="py-2 px-3 text-xs text-stone-400">
+                              {formatZoneLabel(ing.storageZone)}
+                            </td>
+                            <td className="py-2 px-3">
+                              <input
+                                type="text"
+                                placeholder="Optional"
+                                value={draft.supplierName}
+                                onChange={(e) =>
+                                  updateIngredientCost(ing.id, {
+                                    supplierName: e.target.value,
+                                  })
+                                }
+                                className="w-36 rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-xs text-stone-100 focus:outline-none focus:border-amber-500"
+                              />
+                            </td>
+                            <td className="py-2 px-3">
+                              <select
+                                value={draft.costInputMode}
+                                onChange={(e) =>
+                                  updateIngredientCost(ing.id, {
+                                    costInputMode: normalizeCostMode(
+                                      e.target.value
+                                    ),
+                                  })
+                                }
+                                className="rounded-md bg-stone-950 border border-stone-700 px-2 py-1.5 text-xs text-stone-100 focus:outline-none focus:border-amber-500"
+                              >
+                                <option value="per_kg">Per kg</option>
+                                <option value="per_50lb_bag">
+                                  Per 50 lb bag
+                                </option>
+                              </select>
+                            </td>
+                            <td className="py-2 px-3">
+                              <DecimalInput
+                                prefix="$"
+                                value={draft.priceInput}
+                                onChange={(v) =>
+                                  updateIngredientCost(ing.id, {
+                                    priceInput: v,
+                                  })
+                                }
+                              />
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono text-amber-300">
+                              {formatMoney(normalized, 3)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {/* Section 4: Per-SKU Unit Cost, Pricing & Daily Production */}
+            <section className="space-y-4">
+              <h2 className="text-lg font-semibold text-stone-100">
+                4. SKU Unit Cost, Pricing &amp; Daily Volume
+              </h2>
+
+              {skuItems.length === 0 ? (
+                <div className="p-5 rounded-xl bg-stone-900 border border-stone-800 text-sm text-stone-400">
+                  No saved formulas found yet. Save at least one formula on the Formula Bench first.
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {skuItems.map((item) => {
+                    const motherDough = formulasById[item.motherDoughId];
+                    const draft = skuDrafts[item.id] ?? DEFAULT_SKU_DRAFT;
+                    const breakdown = breakdownBySkuId.get(item.id);
+                    const hasLines = Boolean(
+                      motherDough &&
+                        motherDough.lines.length > 0 &&
+                        motherDough.lines.some((l) => l.bakersPct > 0)
+                    );
+
+                    return (
+                      <div
+                        key={item.id}
+                        className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 pb-3">
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <h3 className="text-base font-semibold text-stone-100">
+                                {item.nameEn}
+                              </h3>
+                              {item.isDraft && (
+                                <span className="text-[11px] px-2 py-0.5 rounded bg-stone-800 text-stone-300">
+                                  Creates SKU on save
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-stone-400">
+                              {hasLines && motherDough
+                                ? `Mother dough: ${motherDough.nameEn} (${motherDough.lines.length} lines)`
+                                : 'Add ingredient lines on the Formula Bench to calculate cost.'}
+                            </p>
+                          </div>
+
+                          {breakdown && (
+                            <div className="flex flex-wrap items-center gap-3 text-xs">
+                              <div className="px-2.5 py-1 rounded-md bg-stone-950 border border-stone-800">
+                                <span className="text-stone-400">Ing: </span>
+                                <span className="font-mono text-stone-100">
+                                  {formatMoney(breakdown.rawIngredientCost, 3)}
+                                </span>
+                              </div>
+                              <div className="px-2.5 py-1 rounded-md bg-stone-950 border border-stone-800">
+                                <span className="text-stone-400">Loaded: </span>
+                                <span className="font-mono text-amber-300 font-semibold">
+                                  {formatMoney(
+                                    breakdown.fullyLoadedUnitCost,
+                                    3
+                                  )}
+                                </span>
+                              </div>
+                              <div className="px-2.5 py-1 rounded-md bg-stone-950 border border-stone-800">
+                                <span className="text-stone-400">
+                                  Retail Net:{' '}
+                                </span>
+                                <span
+                                  className={`font-mono font-semibold ${marginColorClass(
+                                    breakdown.retailNetMarginPct,
+                                    draft.retailPrice > 0
+                                  )}`}
+                                >
+                                  {draft.retailPrice > 0
+                                    ? formatPct(breakdown.retailNetMarginPct)
+                                    : '—'}
+                                </span>
+                              </div>
+                              <div className="px-2.5 py-1 rounded-md bg-stone-950 border border-stone-800">
+                                <span className="text-stone-400">WS Net: </span>
+                                <span
+                                  className={`font-mono font-semibold ${marginColorClass(
+                                    breakdown.wholesaleNetMarginPct,
+                                    breakdown.effectiveWholesalePrice > 0
+                                  )}`}
+                                >
+                                  {breakdown.effectiveWholesalePrice > 0
+                                    ? formatPct(breakdown.wholesaleNetMarginPct)
+                                    : '—'}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Unit Raw Wt (g)
+                            </label>
+                            <DecimalInput
+                              min={1}
+                              placeholder="900"
+                              value={draft.unitRawWeightG}
+                              onChange={(v) =>
+                                updateSkuDraft(item.id, { unitRawWeightG: v })
+                              }
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Bake Loss (%)
+                            </label>
+                            <DecimalInput
+                              suffix="%"
+                              value={draft.bakeLossPct}
+                              onChange={(v) =>
+                                updateSkuDraft(item.id, { bakeLossPct: v })
+                              }
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Packaging / Unit
+                            </label>
+                            <DecimalInput
+                              prefix="$"
+                              value={draft.packagingCostPerUnit}
+                              onChange={(v) =>
+                                updateSkuDraft(item.id, {
+                                  packagingCostPerUnit: v,
+                                })
+                              }
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Labor Mins / Batch
+                            </label>
+                            <DecimalInput
+                              value={draft.handsOnLaborMinsPerBatch}
+                              onChange={(v) =>
+                                updateSkuDraft(item.id, {
+                                  handsOnLaborMinsPerBatch: v,
+                                })
+                              }
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Batch Basis (units)
+                            </label>
+                            <DecimalInput
+                              integerOnly
+                              min={1}
+                              placeholder="1"
+                              value={draft.laborBatchBasisUnits}
+                              onChange={(v) =>
+                                updateSkuDraft(item.id, {
+                                  laborBatchBasisUnits: v,
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Retail Price
+                            </label>
+                            <DecimalInput
+                              prefix="$"
+                              value={draft.retailPrice}
+                              onChange={(v) =>
+                                updateSkuDraft(item.id, { retailPrice: v })
+                              }
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Wholesale Price
+                            </label>
+                            <DecimalInput
+                              prefix="$"
+                              value={draft.wholesalePrice}
+                              onChange={(v) =>
+                                updateSkuDraft(item.id, { wholesalePrice: v })
+                              }
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Daily Retail Units
+                            </label>
+                            <DecimalInput
+                              integerOnly
+                              value={draft.plannedRetailUnits}
+                              onChange={(v) =>
+                                updateSkuDraft(item.id, {
+                                  plannedRetailUnits: v,
+                                })
+                              }
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Daily Wholesale Units
+                            </label>
+                            <DecimalInput
+                              integerOnly
+                              value={draft.plannedWholesaleUnits}
+                              onChange={(v) =>
+                                updateSkuDraft(item.id, {
+                                  plannedWholesaleUnits: v,
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+
+                        {breakdown && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-stone-400 bg-stone-950/70 rounded-lg px-3 py-2 border border-stone-800">
+                            <span>
+                              Cost build: Ing{' '}
+                              <span className="text-stone-200 font-mono">
+                                {formatMoney(breakdown.rawIngredientCost, 3)}
+                              </span>{' '}
+                              + Pack{' '}
+                              <span className="text-stone-200 font-mono">
+                                {formatMoney(breakdown.packagingCost, 3)}
+                              </span>{' '}
+                              + Labor{' '}
+                              <span className="text-stone-200 font-mono">
+                                {formatMoney(breakdown.burdenedLaborCost, 3)}
+                              </span>{' '}
+                              ={' '}
+                              <span className="text-amber-300 font-mono font-semibold">
+                                {formatMoney(breakdown.fullyLoadedUnitCost, 3)}
+                              </span>
+                            </span>
+                            <span>
+                              Eff. WS:{' '}
+                              <span className="text-stone-200 font-mono">
+                                {formatMoney(breakdown.effectiveWholesalePrice)}
+                              </span>
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Section 5: Margin Comparison Table */}
+            {pnl.skuBreakdowns.length > 0 && (
+              <section className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-3">
+                <h2 className="text-lg font-semibold text-stone-100">
+                  5. Unit Margin Summary
+                </h2>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm text-left">
+                    <thead className="text-xs uppercase text-stone-400 border-b border-stone-800">
+                      <tr>
+                        <th className="py-2 pr-3">SKU</th>
+                        <th className="py-2 px-3 text-right">Ing. Cost</th>
+                        <th className="py-2 px-3 text-right">Loaded Cost</th>
+                        <th className="py-2 px-3 text-right">Retail</th>
+                        <th className="py-2 px-3 text-right">Ret. Gross %</th>
+                        <th className="py-2 px-3 text-right">Ret. Net %</th>
+                        <th className="py-2 px-3 text-right">Eff. WS</th>
+                        <th className="py-2 pl-3 text-right">WS Net %</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-800">
+                      {pnl.skuBreakdowns.map((b) => (
+                        <tr key={b.skuId}>
+                          <td className="py-2.5 pr-3 font-medium text-stone-100">
+                            {b.skuName}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-stone-300">
+                            {formatMoney(b.rawIngredientCost, 3)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-amber-300">
+                            {formatMoney(b.fullyLoadedUnitCost, 3)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-stone-200">
+                            {formatMoney(b.retailPrice)}
+                          </td>
+                          <td
+                            className={`py-2.5 px-3 text-right font-mono ${marginColorClass(
+                              b.retailGrossMarginPct,
+                              b.retailPrice > 0
+                            )}`}
+                          >
+                            {b.retailPrice > 0
+                              ? formatPct(b.retailGrossMarginPct)
+                              : '—'}
+                          </td>
+                          <td
+                            className={`py-2.5 px-3 text-right font-mono ${marginColorClass(
+                              b.retailNetMarginPct,
+                              b.retailPrice > 0
+                            )}`}
+                          >
+                            {b.retailPrice > 0
+                              ? formatPct(b.retailNetMarginPct)
+                              : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-stone-200">
+                            {formatMoney(b.effectiveWholesalePrice)}
+                          </td>
+                          <td
+                            className={`py-2.5 pl-3 text-right font-mono ${marginColorClass(
+                              b.wholesaleNetMarginPct,
+                              b.effectiveWholesalePrice > 0
+                            )}`}
+                          >
+                            {b.effectiveWholesalePrice > 0
+                              ? formatPct(b.wholesaleNetMarginPct)
+                              : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+          </>
+        )}
+      </div>
+    </main>
+  );
+}
