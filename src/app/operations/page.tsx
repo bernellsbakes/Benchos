@@ -7,6 +7,8 @@ type ActiveTab = 'shift_notes' | 'equipment';
 type EquipmentType = 'mixer' | 'oven' | 'rack';
 type NotePriority = 'info' | 'warning' | 'urgent';
 
+const RESOLVED_PAGE_SIZE = 30;
+
 interface EquipmentProfile {
   id: string;
   name: string;
@@ -68,6 +70,28 @@ function formatTimestamp(iso: string): string {
     hour: 'numeric',
     minute: '2-digit',
   });
+}
+
+function mapNoteRow(row: {
+  id: string;
+  author_id?: string | null;
+  author_name?: string | null;
+  message?: string | null;
+  priority?: string | null;
+  pinned?: boolean | null;
+  resolved?: boolean | null;
+  created_at?: string | null;
+}): ShiftNote {
+  return {
+    id: row.id,
+    authorId: row.author_id ?? null,
+    authorName: row.author_name || 'Baker',
+    message: row.message || '',
+    priority: normalizePriority(row.priority),
+    pinned: Boolean(row.pinned),
+    resolved: Boolean(row.resolved),
+    createdAt: row.created_at ?? '',
+  };
 }
 
 function DecimalInput({
@@ -147,7 +171,11 @@ export default function OperationsPage() {
 
   // Data
   const [equipment, setEquipment] = useState<EquipmentProfile[]>([]);
-  const [notes, setNotes] = useState<ShiftNote[]>([]);
+  const [activeNotes, setActiveNotes] = useState<ShiftNote[]>([]);
+  const [resolvedNotes, setResolvedNotes] = useState<ShiftNote[]>([]);
+  const [resolvedLoaded, setResolvedLoaded] = useState<boolean>(false);
+  const [hasMoreResolved, setHasMoreResolved] = useState<boolean>(false);
+  const [loadingResolved, setLoadingResolved] = useState<boolean>(false);
 
   // Shift Note Composer State
   const [authorName, setAuthorName] = useState<string>('');
@@ -237,7 +265,7 @@ export default function OperationsPage() {
         const activeBakeryId = String(resolvedBakeryId);
         setBakeryId(activeBakeryId);
 
-        const [equipRes, notesRes, memberRes] = await Promise.all([
+        const [equipRes, activeNotesRes, memberRes] = await Promise.all([
           supabase
             .from('equipment_profiles')
             .select(
@@ -252,9 +280,9 @@ export default function OperationsPage() {
               'id, author_id, author_name, message, priority, pinned, resolved, created_at'
             )
             .eq('bakery_id', activeBakeryId)
+            .eq('resolved', false)
             .order('pinned', { ascending: false })
-            .order('created_at', { ascending: false })
-            .limit(100),
+            .order('created_at', { ascending: false }),
           currentUser?.id
             ? supabase
                 .from('bakery_members')
@@ -267,7 +295,7 @@ export default function OperationsPage() {
 
         if (!active) return;
 
-        const firstErr = equipRes.error || notesRes.error;
+        const firstErr = equipRes.error || activeNotesRes.error;
         if (firstErr) throw new Error(firstErr.message);
 
         const defaultName =
@@ -304,19 +332,12 @@ export default function OperationsPage() {
           })
         );
 
-        const loadedNotes: ShiftNote[] = (notesRes.data ?? []).map((row) => ({
-          id: row.id,
-          authorId: row.author_id ?? null,
-          authorName: row.author_name || 'Baker',
-          message: row.message || '',
-          priority: normalizePriority(row.priority),
-          pinned: Boolean(row.pinned),
-          resolved: Boolean(row.resolved),
-          createdAt: row.created_at ?? '',
-        }));
+        const loadedActiveNotes: ShiftNote[] = (activeNotesRes.data ?? []).map(
+          mapNoteRow
+        );
 
         setEquipment(loadedEquip);
-        setNotes(loadedNotes);
+        setActiveNotes(loadedActiveNotes);
 
         if (loadedEquip.length > 0) {
           loadEquipIntoEditor(loadedEquip[0]);
@@ -336,14 +357,60 @@ export default function OperationsPage() {
     loadAll();
   }, [supabase]);
 
-  const activeNotesCount = useMemo(
-    () => notes.filter((n) => !n.resolved).length,
-    [notes]
-  );
+  const loadResolvedPage = async (offset: number) => {
+    if (!bakeryId || loadingResolved) return;
+    setLoadingResolved(true);
+    setError(null);
+
+    try {
+      const { data, error: resErr } = await supabase
+        .from('shift_notes')
+        .select(
+          'id, author_id, author_name, message, priority, pinned, resolved, created_at'
+        )
+        .eq('bakery_id', bakeryId)
+        .eq('resolved', true)
+        .order('created_at', { ascending: false })
+        .range(offset, offset + RESOLVED_PAGE_SIZE);
+
+      if (resErr) throw new Error(resErr.message);
+
+      const rows = data ?? [];
+      const more = rows.length > RESOLVED_PAGE_SIZE;
+      const page = more ? rows.slice(0, RESOLVED_PAGE_SIZE) : rows;
+      const mapped = page.map(mapNoteRow);
+
+      setResolvedNotes((prev) => {
+        if (offset === 0) return mapped;
+        const seen = new Set(prev.map((n) => n.id));
+        return [...prev, ...mapped.filter((n) => !seen.has(n.id))];
+      });
+      setHasMoreResolved(more);
+      setResolvedLoaded(true);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to load resolved shift notes.'
+      );
+    } finally {
+      setLoadingResolved(false);
+    }
+  };
+
+  const handleToggleShowResolved = (checked: boolean) => {
+    setShowResolvedNotes(checked);
+    if (checked && !resolvedLoaded) {
+      loadResolvedPage(0);
+    }
+  };
 
   const visibleNotes = useMemo(() => {
-    return notes
-      .filter((n) => (showResolvedNotes ? true : !n.resolved))
+    const combined = showResolvedNotes
+      ? [...activeNotes, ...resolvedNotes]
+      : activeNotes;
+
+    return combined
       .filter((n) =>
         priorityFilter === 'all' ? true : n.priority === priorityFilter
       )
@@ -352,7 +419,7 @@ export default function OperationsPage() {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
         return b.createdAt.localeCompare(a.createdAt);
       });
-  }, [notes, showResolvedNotes, priorityFilter]);
+  }, [activeNotes, resolvedNotes, showResolvedNotes, priorityFilter]);
 
   const handlePostNote = async () => {
     if (!bakeryId) return;
@@ -388,18 +455,13 @@ export default function OperationsPage() {
         throw new Error(insErr?.message || 'Failed to post shift note.');
       }
 
-      const created: ShiftNote = {
-        id: inserted.id,
-        authorId: inserted.author_id ?? null,
-        authorName: inserted.author_name || cleanAuthor,
-        message: inserted.message || trimmedMsg,
-        priority: normalizePriority(inserted.priority),
-        pinned: Boolean(inserted.pinned),
-        resolved: Boolean(inserted.resolved),
-        createdAt: inserted.created_at ?? new Date().toISOString(),
-      };
+      const created = mapNoteRow({
+        ...inserted,
+        author_name: inserted.author_name || cleanAuthor,
+        created_at: inserted.created_at ?? new Date().toISOString(),
+      });
 
-      setNotes((prev) => [created, ...prev]);
+      setActiveNotes((prev) => [created, ...prev]);
       setNoteMessage('');
       setNotePriority('info');
       setNotePinned(false);
@@ -420,9 +482,35 @@ export default function OperationsPage() {
     if (!bakeryId) return;
     setError(null);
 
-    setNotes((prev) =>
-      prev.map((n) => (n.id === note.id ? { ...n, ...patch } : n))
-    );
+    const updatedNote: ShiftNote = { ...note, ...patch };
+    const prevActive = activeNotes;
+    const prevResolved = resolvedNotes;
+
+    if (patch.resolved !== undefined && patch.resolved !== note.resolved) {
+      if (patch.resolved) {
+        setActiveNotes((prev) => prev.filter((n) => n.id !== note.id));
+        if (resolvedLoaded) {
+          setResolvedNotes((prev) => [
+            updatedNote,
+            ...prev.filter((n) => n.id !== note.id),
+          ]);
+        }
+      } else {
+        setResolvedNotes((prev) => prev.filter((n) => n.id !== note.id));
+        setActiveNotes((prev) => [
+          updatedNote,
+          ...prev.filter((n) => n.id !== note.id),
+        ]);
+      }
+    } else if (note.resolved) {
+      setResolvedNotes((prev) =>
+        prev.map((n) => (n.id === note.id ? updatedNote : n))
+      );
+    } else {
+      setActiveNotes((prev) =>
+        prev.map((n) => (n.id === note.id ? updatedNote : n))
+      );
+    }
 
     const { error: updErr } = await supabase
       .from('shift_notes')
@@ -432,13 +520,12 @@ export default function OperationsPage() {
 
     if (updErr) {
       setError(updErr.message);
-      setNotes((prev) =>
-        prev.map((n) => (n.id === note.id ? note : n))
-      );
+      setActiveNotes(prevActive);
+      setResolvedNotes(prevResolved);
     }
   };
 
-  const handleDeleteNote = async (noteId: string) => {
+  const handleDeleteNote = async (note: ShiftNote) => {
     if (!bakeryId) return;
     if (!window.confirm('Delete this shift note permanently?')) return;
     setError(null);
@@ -446,7 +533,7 @@ export default function OperationsPage() {
     const { error: delErr } = await supabase
       .from('shift_notes')
       .delete()
-      .eq('id', noteId)
+      .eq('id', note.id)
       .eq('bakery_id', bakeryId);
 
     if (delErr) {
@@ -454,7 +541,11 @@ export default function OperationsPage() {
       return;
     }
 
-    setNotes((prev) => prev.filter((n) => n.id !== noteId));
+    if (note.resolved) {
+      setResolvedNotes((prev) => prev.filter((n) => n.id !== note.id));
+    } else {
+      setActiveNotes((prev) => prev.filter((n) => n.id !== note.id));
+    }
     setStatusMsg('Shift note deleted.');
   };
 
@@ -679,7 +770,7 @@ export default function OperationsPage() {
                   : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
               }`}
             >
-              Shift Handoff Log ({activeNotesCount})
+              Shift Handoff Log ({activeNotes.length})
             </button>
             <button
               type="button"
@@ -814,14 +905,16 @@ export default function OperationsPage() {
                   <input
                     type="checkbox"
                     checked={showResolvedNotes}
-                    onChange={(e) => setShowResolvedNotes(e.target.checked)}
+                    onChange={(e) =>
+                      handleToggleShowResolved(e.target.checked)
+                    }
                     className="accent-amber-500"
                   />
                   Show resolved notes
                 </label>
               </div>
 
-              {visibleNotes.length === 0 ? (
+              {visibleNotes.length === 0 && !loadingResolved ? (
                 <div className="p-8 rounded-xl bg-stone-900 border border-stone-800 text-sm text-stone-400 text-center">
                   No shift notes match this filter.
                 </div>
@@ -890,7 +983,7 @@ export default function OperationsPage() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDeleteNote(note.id)}
+                            onClick={() => handleDeleteNote(note)}
                             className="px-2 py-1 rounded bg-stone-950 hover:bg-red-950 text-xs text-stone-400 hover:text-red-300 border border-stone-800 cursor-pointer"
                           >
                             Delete
@@ -909,6 +1002,24 @@ export default function OperationsPage() {
                       </p>
                     </article>
                   ))}
+
+                  {showResolvedNotes && loadingResolved && (
+                    <div className="p-4 text-center text-xs text-stone-400">
+                      Loading resolved notes...
+                    </div>
+                  )}
+
+                  {showResolvedNotes && hasMoreResolved && !loadingResolved && (
+                    <div className="pt-1 text-center">
+                      <button
+                        type="button"
+                        onClick={() => loadResolvedPage(resolvedNotes.length)}
+                        className="px-4 py-2 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-700 text-xs font-medium text-stone-200 cursor-pointer"
+                      >
+                        Load Older Resolved Notes
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </section>

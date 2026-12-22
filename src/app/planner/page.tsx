@@ -23,6 +23,8 @@ import {
 
 type BakeDayStatus = 'planned' | 'in_progress' | 'completed';
 
+const BAKE_DAYS_PAGE_SIZE = 30;
+
 interface PlannerSku extends SkuRecord {
   isDraft?: boolean;
 }
@@ -38,6 +40,7 @@ interface SavedBakeDay {
 }
 
 interface BakeDayQtyDraft {
+  itemId?: string;
   retailPar: number;
   wholesaleQty: number;
   actualYieldQty: number | null;
@@ -295,6 +298,8 @@ export default function BakeDayPlannerPage() {
   const [subRecipes, setSubRecipes] = useState<SubRecipeRecord[]>([]);
   const [mixers, setMixers] = useState<EquipmentMixer[]>([]);
   const [savedBakeDays, setSavedBakeDays] = useState<SavedBakeDay[]>([]);
+  const [hasMoreBakeDays, setHasMoreBakeDays] = useState<boolean>(false);
+  const [loadingMoreDays, setLoadingMoreDays] = useState<boolean>(false);
 
   // Active Bake Day state
   const [activeBakeDayId, setActiveBakeDayId] = useState<string | null>(null);
@@ -304,6 +309,9 @@ export default function BakeDayPlannerPage() {
   const [flourTempF, setFlourTempF] = useState<number>(70);
   const [tapWaterTempF, setTapWaterTempF] = useState<number>(60);
   const [groupBowlsByBranch, setGroupBowlsByBranch] = useState<boolean>(false);
+
+  // Realtime sync indicator
+  const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
 
   // Mixer / Levain controls
   const [selectedMixerId, setSelectedMixerId] = useState<string>('');
@@ -331,6 +339,73 @@ export default function BakeDayPlannerPage() {
     setBakeDate((prev) => prev || new Date().toISOString().slice(0, 10));
   }, []);
 
+  // Live Supabase Realtime subscription for multi-tablet bowl checklists
+  useEffect(() => {
+    if (!bakeryId || !activeBakeDayId) {
+      setRealtimeConnected(false);
+      return;
+    }
+
+    const channel = supabase
+      .channel(`bowl_checklists_${activeBakeDayId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'bowl_checklists',
+          filter: `bake_day_id=eq.${activeBakeDayId}`,
+        },
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const row = payload.new as {
+              id: string;
+              mother_dough_id: string;
+              branch_sku_id: string | null;
+              bowl_index: number;
+              ingredient_line_key: string;
+              checked: boolean;
+              checked_at: string | null;
+            };
+            const key = makeChecklistKey(
+              row.mother_dough_id,
+              row.branch_sku_id ?? null,
+              Number(row.bowl_index ?? 1),
+              row.ingredient_line_key
+            );
+            setChecklists((prev) => ({
+              ...prev,
+              [key]: {
+                id: row.id,
+                checked: Boolean(row.checked),
+                checkedAt: row.checked_at ?? null,
+              },
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const oldRow = payload.old as { id?: string };
+            if (!oldRow?.id) return;
+            setChecklists((prev) => {
+              const next = { ...prev };
+              for (const [k, v] of Object.entries(next)) {
+                if (v.id === oldRow.id) {
+                  delete next[k];
+                }
+              }
+              return next;
+            });
+          }
+        }
+      )
+      .subscribe((status) => {
+        setRealtimeConnected(status === 'SUBSCRIBED');
+      });
+
+    return () => {
+      setRealtimeConnected(false);
+      supabase.removeChannel(channel);
+    };
+  }, [supabase, bakeryId, activeBakeDayId]);
+
   const loadBakeDayDetails = async (
     activeBakeryId: string,
     day: SavedBakeDay
@@ -343,7 +418,7 @@ export default function BakeDayPlannerPage() {
       const [itemsRes, checkRes] = await Promise.all([
         supabase
           .from('bake_day_items')
-          .select('sku_id, retail_par, wholesale_qty, actual_yield_qty')
+          .select('id, sku_id, retail_par, wholesale_qty, actual_yield_qty')
           .eq('bakery_id', activeBakeryId)
           .eq('bake_day_id', day.id),
         supabase
@@ -361,6 +436,7 @@ export default function BakeDayPlannerPage() {
       const nextQty: Record<string, BakeDayQtyDraft> = {};
       for (const row of itemsRes.data ?? []) {
         nextQty[row.sku_id] = {
+          itemId: row.id,
           retailPar: Number(row.retail_par ?? 0),
           wholesaleQty: Number(row.wholesale_qty ?? 0),
           actualYieldQty:
@@ -491,7 +567,7 @@ export default function BakeDayPlannerPage() {
             )
             .eq('bakery_id', activeBakeryId)
             .order('bake_date', { ascending: false })
-            .limit(30),
+            .range(0, BAKE_DAYS_PAGE_SIZE),
         ]);
 
         if (!active) return;
@@ -669,7 +745,13 @@ export default function BakeDayPlannerPage() {
             defaultFrictionFactorF: Number(e.default_friction_factor_f ?? 24),
           }));
 
-        const loadedDays: SavedBakeDay[] = (daysRes.data ?? []).map((d) => ({
+        const rawDays = daysRes.data ?? [];
+        const hasMore = rawDays.length > BAKE_DAYS_PAGE_SIZE;
+        const pageDays = hasMore
+          ? rawDays.slice(0, BAKE_DAYS_PAGE_SIZE)
+          : rawDays;
+
+        const loadedDays: SavedBakeDay[] = pageDays.map((d) => ({
           id: d.id,
           bakeDate: d.bake_date,
           ambientTempF: Number(d.ambient_temp_f ?? 72),
@@ -685,6 +767,7 @@ export default function BakeDayPlannerPage() {
         setSkus(loadedSkus);
         setMixers(loadedMixers);
         setSavedBakeDays(loadedDays);
+        setHasMoreBakeDays(hasMore);
 
         if (loadedMixers.length > 0) {
           setSelectedMixerId(loadedMixers[0].id);
@@ -708,6 +791,53 @@ export default function BakeDayPlannerPage() {
     loadAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [supabase]);
+
+  const handleLoadOlderBakeDays = async () => {
+    if (!bakeryId || loadingMoreDays) return;
+    setLoadingMoreDays(true);
+    setError(null);
+
+    try {
+      const start = savedBakeDays.length;
+      const { data, error: moreErr } = await supabase
+        .from('bake_days')
+        .select(
+          'id, bake_date, ambient_temp_f, flour_temp_f, tap_water_temp_f, group_bowls_by_branch, status'
+        )
+        .eq('bakery_id', bakeryId)
+        .order('bake_date', { ascending: false })
+        .range(start, start + BAKE_DAYS_PAGE_SIZE);
+
+      if (moreErr) throw new Error(moreErr.message);
+
+      const rows = data ?? [];
+      const more = rows.length > BAKE_DAYS_PAGE_SIZE;
+      const page = more ? rows.slice(0, BAKE_DAYS_PAGE_SIZE) : rows;
+
+      const mapped: SavedBakeDay[] = page.map((d) => ({
+        id: d.id,
+        bakeDate: d.bake_date,
+        ambientTempF: Number(d.ambient_temp_f ?? 72),
+        flourTempF: Number(d.flour_temp_f ?? 70),
+        tapWaterTempF: Number(d.tap_water_temp_f ?? 60),
+        groupBowlsByBranch: Boolean(d.group_bowls_by_branch),
+        status: normalizeStatus(d.status),
+      }));
+
+      setSavedBakeDays((prev) => {
+        const seen = new Set(prev.map((d) => d.id));
+        const merged = [...prev, ...mapped.filter((d) => !seen.has(d.id))];
+        return merged.sort((a, b) => b.bakeDate.localeCompare(a.bakeDate));
+      });
+      setHasMoreBakeDays(more);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to load older bake days.'
+      );
+    } finally {
+      setLoadingMoreDays(false);
+    }
+  };
 
   const ingredientsById = useMemo(() => {
     const map: Record<string, IngredientRecord> = {};
@@ -1161,17 +1291,21 @@ export default function BakeDayPlannerPage() {
         savedDayId = insDay.id;
       }
 
-      // 3. Replace `bake_day_items` for this bake day
-      const { error: delItemsErr } = await supabase
+      // 3. Safe diff sync for `bake_day_items` (avoids delete-all race condition)
+      const { data: existingRows, error: existingErr } = await supabase
         .from('bake_day_items')
-        .delete()
-        .eq('bake_day_id', savedDayId)
-        .eq('bakery_id', bakeryId);
+        .select('id, sku_id')
+        .eq('bakery_id', bakeryId)
+        .eq('bake_day_id', savedDayId);
 
-      if (delItemsErr) throw new Error(delItemsErr.message);
+      if (existingErr) throw new Error(existingErr.message);
+
+      const existingIdBySku = new Map<string, string>(
+        (existingRows ?? []).map((r) => [r.sku_id, r.id])
+      );
 
       const remappedQty: Record<string, BakeDayQtyDraft> = {};
-      const itemRows: Array<{
+      const rowsToInsert: Array<{
         bakery_id: string;
         bake_day_id: string;
         sku_id: string;
@@ -1179,6 +1313,14 @@ export default function BakeDayPlannerPage() {
         wholesale_qty: number;
         actual_yield_qty: number | null;
       }> = [];
+      const rowsToUpdate: Array<{
+        id: string;
+        sku_id: string;
+        retail_par: number;
+        wholesale_qty: number;
+        actual_yield_qty: number | null;
+      }> = [];
+      const idsToDelete: string[] = [];
 
       for (const [oldSkuId, q] of Object.entries(qtyBySkuId)) {
         const realSkuId = draftIdToRealId.get(oldSkuId) ?? oldSkuId;
@@ -1189,32 +1331,80 @@ export default function BakeDayPlannerPage() {
             ? Math.max(0, Math.round(q.actualYieldQty))
             : null;
 
+        const existingId = existingIdBySku.get(realSkuId) ?? q.itemId;
+        const hasValues = retail + wholesale > 0 || actual !== null;
+
         remappedQty[realSkuId] = {
+          itemId: existingId,
           retailPar: retail,
           wholesaleQty: wholesale,
           actualYieldQty: actual,
         };
 
-        if (
-          (retail + wholesale > 0 || actual !== null) &&
-          !realSkuId.startsWith('draft_sku_')
-        ) {
-          itemRows.push({
-            bakery_id: bakeryId,
-            bake_day_id: savedDayId!,
-            sku_id: realSkuId,
-            retail_par: retail,
-            wholesale_qty: wholesale,
-            actual_yield_qty: actual,
-          });
+        if (realSkuId.startsWith('draft_sku_')) continue;
+
+        if (hasValues) {
+          if (existingId) {
+            rowsToUpdate.push({
+              id: existingId,
+              sku_id: realSkuId,
+              retail_par: retail,
+              wholesale_qty: wholesale,
+              actual_yield_qty: actual,
+            });
+          } else {
+            rowsToInsert.push({
+              bakery_id: bakeryId,
+              bake_day_id: savedDayId!,
+              sku_id: realSkuId,
+              retail_par: retail,
+              wholesale_qty: wholesale,
+              actual_yield_qty: actual,
+            });
+          }
+        } else if (existingId) {
+          idsToDelete.push(existingId);
         }
       }
 
-      if (itemRows.length > 0) {
-        const { error: insItemsErr } = await supabase
+      if (idsToDelete.length > 0) {
+        const { error: delErr } = await supabase
           .from('bake_day_items')
-          .insert(itemRows);
+          .delete()
+          .in('id', idsToDelete)
+          .eq('bakery_id', bakeryId);
+        if (delErr) throw new Error(delErr.message);
+      }
+
+      if (rowsToUpdate.length > 0) {
+        const { error: updItemsErr } = await supabase
+          .from('bake_day_items')
+          .upsert(
+            rowsToUpdate.map((r) => ({
+              id: r.id,
+              bakery_id: bakeryId,
+              bake_day_id: savedDayId!,
+              sku_id: r.sku_id,
+              retail_par: r.retail_par,
+              wholesale_qty: r.wholesale_qty,
+              actual_yield_qty: r.actual_yield_qty,
+            })),
+            { onConflict: 'id' }
+          );
+        if (updItemsErr) throw new Error(updItemsErr.message);
+      }
+
+      if (rowsToInsert.length > 0) {
+        const { data: insertedItems, error: insItemsErr } = await supabase
+          .from('bake_day_items')
+          .insert(rowsToInsert)
+          .select('id, sku_id');
         if (insItemsErr) throw new Error(insItemsErr.message);
+        for (const row of insertedItems ?? []) {
+          if (remappedQty[row.sku_id]) {
+            remappedQty[row.sku_id].itemId = row.id;
+          }
+        }
       }
 
       const savedRecord: SavedBakeDay = {
@@ -1338,11 +1528,24 @@ export default function BakeDayPlannerPage() {
         {/* Header */}
         <header className="print:hidden flex flex-wrap items-center justify-between gap-4 border-b border-stone-800 pb-4">
           <div>
-            <h1 className="text-2xl font-bold tracking-tight text-amber-400">
-              BenchOS · Bake Day Planner
-            </h1>
+            <div className="flex items-center gap-2.5">
+              <h1 className="text-2xl font-bold tracking-tight text-amber-400">
+                BenchOS · Bake Day Planner
+              </h1>
+              {activeBakeDayId && (
+                <span
+                  className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
+                    realtimeConnected
+                      ? 'bg-emerald-950/70 border-emerald-700 text-emerald-300'
+                      : 'bg-stone-900 border-stone-700 text-stone-400'
+                  }`}
+                >
+                  {realtimeConnected ? '● Live Sync' : '○ Connecting...'}
+                </span>
+              )}
+            </div>
             <p className="text-sm text-stone-400">
-              Schedule retail &amp; wholesale runs, log post-bake actual yields, and check off bowls live.
+              Schedule retail &amp; wholesale runs, log post-bake actual yields, and check off bowls live across tablets.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1399,10 +1602,11 @@ export default function BakeDayPlannerPage() {
             {/* Section 1: Bake Day Controls & Shop Temps */}
             <section className="print:hidden bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
               <div className="flex flex-wrap items-end justify-between gap-4 border-b border-stone-800 pb-4">
-                <div className="flex flex-wrap items-end gap-4">
+                <div className="flex flex-wrap items-end gap-3">
                   <div className="w-56">
                     <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
-                      Saved Bake Days
+                      Saved Bake Days ({savedBakeDays.length}
+                      {hasMoreBakeDays ? '+' : ''})
                     </label>
                     <select
                       value={activeBakeDayId ?? ''}
@@ -1424,6 +1628,17 @@ export default function BakeDayPlannerPage() {
                       ))}
                     </select>
                   </div>
+
+                  {hasMoreBakeDays && (
+                    <button
+                      type="button"
+                      onClick={handleLoadOlderBakeDays}
+                      disabled={loadingMoreDays}
+                      className="px-3 py-1.5 rounded-md bg-stone-800 hover:bg-stone-700 disabled:opacity-50 text-xs font-medium text-stone-200 border border-stone-700 cursor-pointer"
+                    >
+                      {loadingMoreDays ? 'Loading...' : 'Load Older'}
+                    </button>
+                  )}
 
                   <div className="w-40">
                     <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
@@ -1786,7 +2001,7 @@ export default function BakeDayPlannerPage() {
                     </h2>
                     {!activeBakeDayId && (
                       <span className="print:hidden text-xs text-amber-300">
-                        Tip: Click &ldquo;Save Bake Day&rdquo; above to sync checkboxes to Supabase.
+                        Tip: Click &ldquo;Save Bake Day&rdquo; above to sync checkboxes live across tablets.
                       </span>
                     )}
                   </div>

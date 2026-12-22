@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import {
   BakeryFinancialConfig,
@@ -25,6 +25,9 @@ import {
   SubRecipeRecord,
   roundTo,
 } from '@/lib/math/types';
+
+const BAKE_DAYS_PAGE_SIZE = 30;
+const UPDATE_CHUNK_SIZE = 10;
 
 interface IngredientCostDraft {
   priceInput: number;
@@ -91,6 +94,21 @@ async function hashPin(pin: string, bakeryId: string): Promise<string> {
   return Array.from(new Uint8Array(hashBuffer))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
+}
+
+async function runInChunks<T>(
+  items: T[],
+  chunkSize: number,
+  worker: (item: T) => PromiseLike<{ error: { message: string } | null }>
+): Promise<void> {
+  for (let i = 0; i < items.length; i += chunkSize) {
+    const chunk = items.slice(i, i + chunkSize);
+    const results = await Promise.all(chunk.map(worker));
+    const firstErr = results.find((r) => r.error)?.error;
+    if (firstErr) {
+      throw new Error(firstErr.message);
+    }
+  }
 }
 
 function normalizeStorageZone(zone: string | null | undefined): StorageZone {
@@ -295,6 +313,11 @@ export default function CostingPage() {
     {}
   );
 
+  // Dirty-row tracking to avoid redundant updates on bulk save
+  const dirtyConfigRef = useRef<boolean>(false);
+  const dirtyIngredientIdsRef = useRef<Set<string>>(new Set());
+  const dirtySkuIdsRef = useRef<Set<string>>(new Set());
+
   // Manager PIN Lock state
   const [managerPinHash, setManagerPinHash] = useState<string | null>(null);
   const [isPinUnlocked, setIsPinUnlocked] = useState<boolean>(true);
@@ -302,8 +325,10 @@ export default function CostingPage() {
   const [pinError, setPinError] = useState<string | null>(null);
   const [verifyingPin, setVerifyingPin] = useState<boolean>(false);
 
-  // Saved Bake Days Sync
+  // Saved Bake Days Sync (paginated)
   const [savedBakeDays, setSavedBakeDays] = useState<SavedBakeDayOption[]>([]);
+  const [hasMoreBakeDays, setHasMoreBakeDays] = useState<boolean>(false);
+  const [loadingMoreDays, setLoadingMoreDays] = useState<boolean>(false);
   const [selectedBakeDayId, setSelectedBakeDayId] = useState<string>('');
   const [syncingBakeDay, setSyncingBakeDay] = useState<boolean>(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
@@ -415,7 +440,7 @@ export default function CostingPage() {
             .select('id, bake_date, status')
             .eq('bakery_id', activeBakeryId)
             .order('bake_date', { ascending: false })
-            .limit(30),
+            .range(0, BAKE_DAYS_PAGE_SIZE),
         ]);
 
         if (!active) return;
@@ -672,13 +697,21 @@ export default function CostingPage() {
           };
         }
 
-        const loadedDays: SavedBakeDayOption[] = (daysRes.data ?? []).map(
-          (d) => ({
-            id: d.id,
-            bakeDate: d.bake_date,
-            status: String(d.status ?? 'planned'),
-          })
-        );
+        const rawDays = daysRes.data ?? [];
+        const hasMore = rawDays.length > BAKE_DAYS_PAGE_SIZE;
+        const pageDays = hasMore
+          ? rawDays.slice(0, BAKE_DAYS_PAGE_SIZE)
+          : rawDays;
+
+        const loadedDays: SavedBakeDayOption[] = pageDays.map((d) => ({
+          id: d.id,
+          bakeDate: d.bake_date,
+          status: String(d.status ?? 'planned'),
+        }));
+
+        dirtyConfigRef.current = false;
+        dirtyIngredientIdsRef.current.clear();
+        dirtySkuIdsRef.current.clear();
 
         setIngredients(loadedIngredients);
         setFormulas(loadedFormulas);
@@ -689,6 +722,7 @@ export default function CostingPage() {
         setIngredientCosts(nextCosts);
         setSkuDrafts(nextSkuDrafts);
         setSavedBakeDays(loadedDays);
+        setHasMoreBakeDays(hasMore);
         if (loadedDays.length > 0) {
           setSelectedBakeDayId(loadedDays[0].id);
         }
@@ -708,6 +742,47 @@ export default function CostingPage() {
       active = false;
     };
   }, [supabase]);
+
+  const handleLoadOlderBakeDays = async () => {
+    if (!bakeryId || loadingMoreDays) return;
+    setLoadingMoreDays(true);
+    setError(null);
+
+    try {
+      const start = savedBakeDays.length;
+      const { data, error: moreErr } = await supabase
+        .from('bake_days')
+        .select('id, bake_date, status')
+        .eq('bakery_id', bakeryId)
+        .order('bake_date', { ascending: false })
+        .range(start, start + BAKE_DAYS_PAGE_SIZE);
+
+      if (moreErr) throw new Error(moreErr.message);
+
+      const rows = data ?? [];
+      const more = rows.length > BAKE_DAYS_PAGE_SIZE;
+      const page = more ? rows.slice(0, BAKE_DAYS_PAGE_SIZE) : rows;
+
+      const mapped: SavedBakeDayOption[] = page.map((d) => ({
+        id: d.id,
+        bakeDate: d.bake_date,
+        status: String(d.status ?? 'planned'),
+      }));
+
+      setSavedBakeDays((prev) => {
+        const seen = new Set(prev.map((d) => d.id));
+        const merged = [...prev, ...mapped.filter((d) => !seen.has(d.id))];
+        return merged.sort((a, b) => b.bakeDate.localeCompare(a.bakeDate));
+      });
+      setHasMoreBakeDays(more);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to load older bake days.'
+      );
+    } finally {
+      setLoadingMoreDays(false);
+    }
+  };
 
   const handleUnlockPin = async () => {
     if (!bakeryId || !managerPinHash) return;
@@ -898,6 +973,7 @@ export default function CostingPage() {
     value: number
   ) => {
     setConfig((prev) => ({ ...prev, [field]: value }));
+    dirtyConfigRef.current = true;
     setHasUnsaved(true);
     setSaveMessage(null);
   };
@@ -917,6 +993,7 @@ export default function CostingPage() {
         ...patch,
       },
     }));
+    dirtyIngredientIdsRef.current.add(ingredientId);
     setHasUnsaved(true);
     setSaveMessage(null);
   };
@@ -946,6 +1023,7 @@ export default function CostingPage() {
         (k) => k === 'plannedRetailUnits' || k === 'plannedWholesaleUnits'
       )
     ) {
+      dirtySkuIdsRef.current.add(skuId);
       setHasUnsaved(true);
       setSaveMessage(null);
     }
@@ -1031,183 +1109,170 @@ export default function CostingPage() {
 
       const nowIso = new Date().toISOString();
 
-      // 1. Save bakery_financial_settings
-      const { data: existingSettings, error: settingsCheckErr } = await supabase
-        .from('bakery_financial_settings')
-        .select('bakery_id')
-        .eq('bakery_id', activeBakeryId)
-        .maybeSingle();
-
-      if (settingsCheckErr) throw new Error(settingsCheckErr.message);
-
-      if (existingSettings) {
-        const { error: settingsUpdErr } = await supabase
+      // 1. Save bakery_financial_settings (only if modified)
+      if (dirtyConfigRef.current) {
+        const { error: settingsUpsertErr } = await supabase
           .from('bakery_financial_settings')
-          .update({
-            daily_fixed_overhead: config.dailyFixedOverhead,
-            default_baker_hourly_wage: config.defaultBakerHourlyWage,
-            payroll_burden_pct: config.payrollBurdenPct,
-            wholesale_tier_discount_pct: config.wholesaleTierDiscountPct,
-            updated_at: nowIso,
-          })
-          .eq('bakery_id', activeBakeryId);
-        if (settingsUpdErr) throw new Error(settingsUpdErr.message);
-      } else {
-        const { error: settingsInsErr } = await supabase
-          .from('bakery_financial_settings')
-          .insert({
-            bakery_id: activeBakeryId,
-            daily_fixed_overhead: config.dailyFixedOverhead,
-            default_baker_hourly_wage: config.defaultBakerHourlyWage,
-            payroll_burden_pct: config.payrollBurdenPct,
-            wholesale_tier_discount_pct: config.wholesaleTierDiscountPct,
-            updated_at: nowIso,
-          });
-        if (settingsInsErr) throw new Error(settingsInsErr.message);
-      }
-
-      // 2. Save ingredient_costs
-      const { data: existingCostRows, error: costCheckErr } = await supabase
-        .from('ingredient_costs')
-        .select('ingredient_id')
-        .eq('bakery_id', activeBakeryId);
-
-      if (costCheckErr) throw new Error(costCheckErr.message);
-
-      const existingCostIds = new Set(
-        (existingCostRows ?? []).map((r) => r.ingredient_id)
-      );
-
-      const costInserts: Array<{
-        bakery_id: string;
-        ingredient_id: string;
-        cost_per_kg: number;
-        cost_input_mode: CostInputMode;
-        supplier_name: string | null;
-        updated_at: string;
-      }> = [];
-      const costUpdates: Array<
-        PromiseLike<{ error: { message: string } | null }>
-      > = [];
-
-      for (const ing of ingredients) {
-        const draft = ingredientCosts[ing.id] ?? {
-          priceInput: 0,
-          costInputMode: 'per_kg' as CostInputMode,
-          supplierName: '',
-        };
-        const perKg = normalizeCostPerKg(draft.priceInput, draft.costInputMode);
-        const cleanSupplier = draft.supplierName.trim() || null;
-        const alreadyExists = existingCostIds.has(ing.id);
-
-        if (!alreadyExists && perKg === 0 && !cleanSupplier) {
-          continue;
-        }
-
-        if (alreadyExists) {
-          costUpdates.push(
-            supabase
-              .from('ingredient_costs')
-              .update({
-                cost_per_kg: perKg,
-                cost_input_mode: draft.costInputMode,
-                supplier_name: cleanSupplier,
-                updated_at: nowIso,
-              })
-              .eq('bakery_id', activeBakeryId)
-              .eq('ingredient_id', ing.id)
-          );
-        } else {
-          costInserts.push({
-            bakery_id: activeBakeryId,
-            ingredient_id: ing.id,
-            cost_per_kg: perKg,
-            cost_input_mode: draft.costInputMode,
-            supplier_name: cleanSupplier,
-            updated_at: nowIso,
-          });
-        }
-      }
-
-      if (costInserts.length > 0) {
-        const { error: costInsErr } = await supabase
-          .from('ingredient_costs')
-          .insert(costInserts);
-        if (costInsErr) throw new Error(costInsErr.message);
-      }
-
-      if (costUpdates.length > 0) {
-        const updateResults = await Promise.all(costUpdates);
-        const firstUpdErr = updateResults.find((r) => r.error)?.error;
-        if (firstUpdErr) throw new Error(firstUpdErr.message);
-      }
-
-      // 3. Save skus
-      const draftIdToRealId = new Map<string, string>();
-      const updatedSkuItems: EditableSkuItem[] = [];
-
-      for (const item of skuItems) {
-        const draft = skuDrafts[item.id] ?? DEFAULT_SKU_DRAFT;
-
-        if (item.isDraft) {
-          const { data: insertedSku, error: skuInsErr } = await supabase
-            .from('skus')
-            .insert({
+          .upsert(
+            {
               bakery_id: activeBakeryId,
-              mother_dough_id: item.motherDoughId,
-              name_en: item.nameEn,
-              unit_raw_weight_g: Math.max(1, draft.unitRawWeightG),
-              bake_loss_pct: Math.max(0, draft.bakeLossPct),
-              is_scrap_sink: false,
-              oven_units_per_load: 1,
-              rack_units_per_pan: 1,
-              active: true,
+              daily_fixed_overhead: config.dailyFixedOverhead,
+              default_baker_hourly_wage: config.defaultBakerHourlyWage,
+              payroll_burden_pct: config.payrollBurdenPct,
+              wholesale_tier_discount_pct: config.wholesaleTierDiscountPct,
               updated_at: nowIso,
-            })
-            .select('id')
-            .single();
+            },
+            { onConflict: 'bakery_id' }
+          );
+        if (settingsUpsertErr) throw new Error(settingsUpsertErr.message);
+      }
 
-          if (skuInsErr || !insertedSku) {
-            throw new Error(
-              skuInsErr?.message || `Failed to create SKU for ${item.nameEn}`
-            );
+      // 2. Bulk-save modified ingredient_costs
+      const dirtyIngIds = Array.from(dirtyIngredientIdsRef.current);
+      if (dirtyIngIds.length > 0) {
+        const costRows = dirtyIngIds.map((ingId) => {
+          const draft = ingredientCosts[ingId] ?? {
+            priceInput: 0,
+            costInputMode: 'per_kg' as CostInputMode,
+            supplierName: '',
+          };
+          return {
+            bakery_id: activeBakeryId!,
+            ingredient_id: ingId,
+            cost_per_kg: normalizeCostPerKg(
+              draft.priceInput,
+              draft.costInputMode
+            ),
+            cost_input_mode: draft.costInputMode,
+            supplier_name: draft.supplierName.trim() || null,
+            updated_at: nowIso,
+          };
+        });
+
+        const { error: bulkCostErr } = await supabase
+          .from('ingredient_costs')
+          .upsert(costRows, { onConflict: 'bakery_id,ingredient_id' });
+
+        if (bulkCostErr) {
+          // Safe fallback if unique constraint differs: insert missing, update existing in chunks
+          const { data: existingCostRows, error: costCheckErr } = await supabase
+            .from('ingredient_costs')
+            .select('ingredient_id')
+            .eq('bakery_id', activeBakeryId)
+            .in('ingredient_id', dirtyIngIds);
+
+          if (costCheckErr) throw new Error(costCheckErr.message);
+
+          const existingCostIds = new Set(
+            (existingCostRows ?? []).map((r) => r.ingredient_id)
+          );
+          const toInsert = costRows.filter(
+            (r) => !existingCostIds.has(r.ingredient_id)
+          );
+          const toUpdate = costRows.filter((r) =>
+            existingCostIds.has(r.ingredient_id)
+          );
+
+          if (toInsert.length > 0) {
+            const { error: insErr } = await supabase
+              .from('ingredient_costs')
+              .insert(toInsert);
+            if (insErr) throw new Error(insErr.message);
           }
 
-          draftIdToRealId.set(item.id, insertedSku.id);
-          updatedSkuItems.push({
-            ...item,
-            id: insertedSku.id,
-            isDraft: false,
-          });
-        } else {
-          const { error: skuUpdErr } = await supabase
-            .from('skus')
-            .update({
-              unit_raw_weight_g: Math.max(1, draft.unitRawWeightG),
-              bake_loss_pct: Math.max(0, draft.bakeLossPct),
-              updated_at: nowIso,
-            })
-            .eq('id', item.id)
-            .eq('bakery_id', activeBakeryId);
-
-          if (skuUpdErr) throw new Error(skuUpdErr.message);
-          updatedSkuItems.push(item);
+          if (toUpdate.length > 0) {
+            await runInChunks(toUpdate, UPDATE_CHUNK_SIZE, (row) =>
+              supabase
+                .from('ingredient_costs')
+                .update({
+                  cost_per_kg: row.cost_per_kg,
+                  cost_input_mode: row.cost_input_mode,
+                  supplier_name: row.supplier_name,
+                  updated_at: row.updated_at,
+                })
+                .eq('bakery_id', activeBakeryId!)
+                .eq('ingredient_id', row.ingredient_id)
+            );
+          }
         }
       }
 
-      // 4. Save sku_financials
-      const { data: existingFinRows, error: finCheckErr } = await supabase
-        .from('sku_financials')
-        .select('sku_id')
-        .eq('bakery_id', activeBakeryId);
-
-      if (finCheckErr) throw new Error(finCheckErr.message);
-
-      const existingFinIds = new Set(
-        (existingFinRows ?? []).map((r) => r.sku_id)
+      // 3. Bulk-save draft & modified skus
+      const draftIdToRealId = new Map<string, string>();
+      const draftSkusToInsert = skuItems.filter((item) => item.isDraft);
+      const dirtyExistingSkus = skuItems.filter(
+        (item) => !item.isDraft && dirtySkuIdsRef.current.has(item.id)
       );
 
-      const finInserts: Array<{
+      if (draftSkusToInsert.length > 0) {
+        const insertPayloads = draftSkusToInsert.map((item) => {
+          const draft = skuDrafts[item.id] ?? DEFAULT_SKU_DRAFT;
+          return {
+            bakery_id: activeBakeryId!,
+            mother_dough_id: item.motherDoughId,
+            name_en: item.nameEn,
+            unit_raw_weight_g: Math.max(1, draft.unitRawWeightG),
+            bake_loss_pct: Math.max(0, draft.bakeLossPct),
+            is_scrap_sink: false,
+            oven_units_per_load: 1,
+            rack_units_per_pan: 1,
+            active: true,
+            updated_at: nowIso,
+          };
+        });
+
+        const { data: insertedSkus, error: skuInsErr } = await supabase
+          .from('skus')
+          .insert(insertPayloads)
+          .select('id, mother_dough_id, name_en');
+
+        if (skuInsErr || !insertedSkus) {
+          throw new Error(skuInsErr?.message || 'Failed to create new SKUs.');
+        }
+
+        // Match inserted SKUs back to draft IDs by index order
+        draftSkusToInsert.forEach((draftItem, idx) => {
+          const created = insertedSkus[idx];
+          if (created?.id) {
+            draftIdToRealId.set(draftItem.id, created.id);
+          }
+        });
+      }
+
+      if (dirtyExistingSkus.length > 0) {
+        const skuUpsertPayloads = dirtyExistingSkus.map((item) => {
+          const draft = skuDrafts[item.id] ?? DEFAULT_SKU_DRAFT;
+          return {
+            id: item.id,
+            bakery_id: activeBakeryId!,
+            mother_dough_id: item.motherDoughId,
+            name_en: item.nameEn,
+            unit_raw_weight_g: Math.max(1, draft.unitRawWeightG),
+            bake_loss_pct: Math.max(0, draft.bakeLossPct),
+            is_scrap_sink: item.isScrapSink,
+            oven_units_per_load: item.ovenUnitsPerLoad,
+            rack_units_per_pan: item.rackUnitsPerPan,
+            units_per_paton: item.unitsPerPaton,
+            active: true,
+            updated_at: nowIso,
+          };
+        });
+
+        const { error: skuUpsertErr } = await supabase
+          .from('skus')
+          .upsert(skuUpsertPayloads, { onConflict: 'id' });
+
+        if (skuUpsertErr) throw new Error(skuUpsertErr.message);
+      }
+
+      const updatedSkuItems: EditableSkuItem[] = skuItems.map((item) => {
+        const realId = draftIdToRealId.get(item.id);
+        return realId ? { ...item, id: realId, isDraft: false } : item;
+      });
+
+      // 4. Bulk-save sku_financials for newly created or modified SKUs
+      const nextSkuDrafts: Record<string, SkuFinancialDraft> = {};
+      const finRowsToUpsert: Array<{
         sku_id: string;
         bakery_id: string;
         retail_price: number;
@@ -1217,18 +1282,19 @@ export default function CostingPage() {
         labor_batch_basis_units: number;
         updated_at: string;
       }> = [];
-      const finUpdates: Array<
-        PromiseLike<{ error: { message: string } | null }>
-      > = [];
-
-      const nextSkuDrafts: Record<string, SkuFinancialDraft> = {};
 
       for (const oldItem of skuItems) {
         const draft = skuDrafts[oldItem.id] ?? DEFAULT_SKU_DRAFT;
         const realSkuId = draftIdToRealId.get(oldItem.id) ?? oldItem.id;
         nextSkuDrafts[realSkuId] = draft;
 
-        const payload = {
+        const shouldSaveFin =
+          oldItem.isDraft || dirtySkuIdsRef.current.has(oldItem.id);
+        if (!shouldSaveFin) continue;
+
+        finRowsToUpsert.push({
+          sku_id: realSkuId,
+          bakery_id: activeBakeryId!,
           retail_price: Math.max(0, draft.retailPrice),
           wholesale_price: Math.max(0, draft.wholesalePrice),
           packaging_cost_per_unit: Math.max(0, draft.packagingCostPerUnit),
@@ -1241,37 +1307,65 @@ export default function CostingPage() {
             Math.round(draft.laborBatchBasisUnits)
           ),
           updated_at: nowIso,
-        };
+        });
+      }
 
-        if (existingFinIds.has(realSkuId)) {
-          finUpdates.push(
-            supabase
-              .from('sku_financials')
-              .update(payload)
-              .eq('bakery_id', activeBakeryId)
-              .eq('sku_id', realSkuId)
+      if (finRowsToUpsert.length > 0) {
+        const { error: bulkFinErr } = await supabase
+          .from('sku_financials')
+          .upsert(finRowsToUpsert, { onConflict: 'sku_id' });
+
+        if (bulkFinErr) {
+          // Safe fallback if unique constraint differs
+          const targetSkuIds = finRowsToUpsert.map((r) => r.sku_id);
+          const { data: existingFinRows, error: finCheckErr } = await supabase
+            .from('sku_financials')
+            .select('sku_id')
+            .eq('bakery_id', activeBakeryId)
+            .in('sku_id', targetSkuIds);
+
+          if (finCheckErr) throw new Error(finCheckErr.message);
+
+          const existingFinIds = new Set(
+            (existingFinRows ?? []).map((r) => r.sku_id)
           );
-        } else {
-          finInserts.push({
-            sku_id: realSkuId,
-            bakery_id: activeBakeryId,
-            ...payload,
-          });
+          const toInsert = finRowsToUpsert.filter(
+            (r) => !existingFinIds.has(r.sku_id)
+          );
+          const toUpdate = finRowsToUpsert.filter((r) =>
+            existingFinIds.has(r.sku_id)
+          );
+
+          if (toInsert.length > 0) {
+            const { error: insErr } = await supabase
+              .from('sku_financials')
+              .insert(toInsert);
+            if (insErr) throw new Error(insErr.message);
+          }
+
+          if (toUpdate.length > 0) {
+            await runInChunks(toUpdate, UPDATE_CHUNK_SIZE, (row) =>
+              supabase
+                .from('sku_financials')
+                .update({
+                  retail_price: row.retail_price,
+                  wholesale_price: row.wholesale_price,
+                  packaging_cost_per_unit: row.packaging_cost_per_unit,
+                  hands_on_labor_mins_per_batch:
+                    row.hands_on_labor_mins_per_batch,
+                  labor_batch_basis_units: row.labor_batch_basis_units,
+                  updated_at: row.updated_at,
+                })
+                .eq('bakery_id', activeBakeryId!)
+                .eq('sku_id', row.sku_id)
+            );
+          }
         }
       }
 
-      if (finInserts.length > 0) {
-        const { error: finInsErr } = await supabase
-          .from('sku_financials')
-          .insert(finInserts);
-        if (finInsErr) throw new Error(finInsErr.message);
-      }
-
-      if (finUpdates.length > 0) {
-        const finUpdResults = await Promise.all(finUpdates);
-        const firstFinUpdErr = finUpdResults.find((r) => r.error)?.error;
-        if (firstFinUpdErr) throw new Error(firstFinUpdErr.message);
-      }
+      dirtyConfigRef.current = false;
+      dirtyIngredientIdsRef.current.clear();
+      dirtySkuIdsRef.current.clear();
 
       setSkuItems(updatedSkuItems);
       setSkuDrafts(nextSkuDrafts);
@@ -1500,6 +1594,16 @@ export default function CostingPage() {
                         </option>
                       ))}
                     </select>
+                    {hasMoreBakeDays && (
+                      <button
+                        type="button"
+                        onClick={handleLoadOlderBakeDays}
+                        disabled={loadingMoreDays}
+                        className="px-2.5 py-1.5 rounded-md bg-stone-950 hover:bg-stone-800 disabled:opacity-50 text-xs font-medium text-stone-300 border border-stone-700 cursor-pointer"
+                      >
+                        {loadingMoreDays ? 'Loading...' : 'Load Older'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleSyncFromBakeDay}
