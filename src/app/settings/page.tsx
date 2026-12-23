@@ -30,6 +30,15 @@ interface TeamMember {
   kioskDeviceLabel: string;
 }
 
+interface BakeryInvite {
+  id: string;
+  code: string;
+  role: MemberRole;
+  label: string;
+  expiresAt: string;
+  usedAt: string | null;
+}
+
 function normalizeLang(val: string | null | undefined): AppLang {
   return val === 'es' ? 'es' : 'en';
 }
@@ -46,6 +55,24 @@ function normalizeUnitSystem(val: string | null | undefined): UnitSystem {
 function normalizeRole(val: string | null | undefined): MemberRole {
   if (val === 'manager' || val === 'bench_kiosk') return val;
   return 'owner';
+}
+
+function generateInviteCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  let suffix = '';
+  for (let i = 0; i < bytes.length; i++) {
+    suffix += chars[bytes[i] % chars.length];
+  }
+  return `BKR-${suffix}`;
+}
+
+function formatShortDate(iso: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
 async function hashPin(pin: string, bakeryId: string): Promise<string> {
@@ -71,8 +98,12 @@ export default function SettingsPage() {
   const [newPin, setNewPin] = useState<string>('');
   const [confirmPin, setConfirmPin] = useState<string>('');
 
-  // Team state
+  // Team & Invites state
   const [members, setMembers] = useState<TeamMember[]>([]);
+  const [invites, setInvites] = useState<BakeryInvite[]>([]);
+  const [inviteRole, setInviteRole] = useState<MemberRole>('bench_kiosk');
+  const [inviteLabel, setInviteLabel] = useState<string>('');
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
   // UI state
   const [loading, setLoading] = useState<boolean>(true);
@@ -107,7 +138,7 @@ export default function SettingsPage() {
         const activeBakeryId = String(resolvedBakeryId);
         setBakeryId(activeBakeryId);
 
-        const [bakeryRes, finRes, membersRes] = await Promise.all([
+        const [bakeryRes, finRes, membersRes, invitesRes] = await Promise.all([
           supabase
             .from('bakeries')
             .select(
@@ -125,6 +156,12 @@ export default function SettingsPage() {
             .select('id, user_id, display_name, role, kiosk_device_label')
             .eq('bakery_id', activeBakeryId)
             .order('created_at', { ascending: true }),
+          supabase
+            .from('bakery_invites')
+            .select('id, code, role, label, expires_at, used_at')
+            .eq('bakery_id', activeBakeryId)
+            .is('used_at', null)
+            .order('created_at', { ascending: false }),
         ]);
 
         if (!active) return;
@@ -166,6 +203,19 @@ export default function SettingsPage() {
             kioskDeviceLabel: m.kiosk_device_label ?? '',
           }))
         );
+
+        if (!invitesRes.error && invitesRes.data) {
+          setInvites(
+            invitesRes.data.map((inv) => ({
+              id: inv.id,
+              code: inv.code,
+              role: normalizeRole(inv.role),
+              label: inv.label ?? '',
+              expiresAt: inv.expires_at ?? '',
+              usedAt: inv.used_at ?? null,
+            }))
+          );
+        }
       } catch (err) {
         if (!active) return;
         setError(
@@ -239,33 +289,18 @@ export default function SettingsPage() {
       const hashed = await hashPin(newPin, bakeryId);
       const nowIso = new Date().toISOString();
 
-      const { data: existing, error: checkErr } = await supabase
+      const { error: upsertErr } = await supabase
         .from('bakery_financial_settings')
-        .select('bakery_id')
-        .eq('bakery_id', bakeryId)
-        .maybeSingle();
-
-      if (checkErr) throw new Error(checkErr.message);
-
-      if (existing) {
-        const { error: updErr } = await supabase
-          .from('bakery_financial_settings')
-          .update({
-            manager_pin_hash: hashed,
-            updated_at: nowIso,
-          })
-          .eq('bakery_id', bakeryId);
-        if (updErr) throw new Error(updErr.message);
-      } else {
-        const { error: insErr } = await supabase
-          .from('bakery_financial_settings')
-          .insert({
+        .upsert(
+          {
             bakery_id: bakeryId,
             manager_pin_hash: hashed,
             updated_at: nowIso,
-          });
-        if (insErr) throw new Error(insErr.message);
-      }
+          },
+          { onConflict: 'bakery_id' }
+        );
+
+      if (upsertErr) throw new Error(upsertErr.message);
 
       setHasPinSet(true);
       setNewPin('');
@@ -344,6 +379,83 @@ export default function SettingsPage() {
     }
   };
 
+  const handleCreateInvite = async () => {
+    if (!bakeryId) return;
+    setSaving(true);
+    setError(null);
+    setStatusMsg(null);
+
+    try {
+      const code = generateInviteCode();
+      const { data: inserted, error: insErr } = await supabase
+        .from('bakery_invites')
+        .insert({
+          bakery_id: bakeryId,
+          code,
+          role: inviteRole,
+          label: inviteLabel.trim() || null,
+          created_by: currentUserId,
+        })
+        .select('id, code, role, label, expires_at, used_at')
+        .single();
+
+      if (insErr || !inserted) {
+        throw new Error(insErr?.message || 'Failed to create invite link.');
+      }
+
+      const created: BakeryInvite = {
+        id: inserted.id,
+        code: inserted.code,
+        role: normalizeRole(inserted.role),
+        label: inserted.label ?? '',
+        expiresAt: inserted.expires_at ?? '',
+        usedAt: inserted.used_at ?? null,
+      };
+
+      setInvites((prev) => [created, ...prev]);
+      setInviteLabel('');
+      setStatusMsg(`Invite ${created.code} created! Copy the link below to share.`);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to create invite.'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCopyInviteLink = async (code: string) => {
+    try {
+      const url = `${window.location.origin}/join?code=${encodeURIComponent(
+        code
+      )}`;
+      await navigator.clipboard.writeText(url);
+      setCopiedCode(code);
+      setTimeout(() => setCopiedCode(null), 2000);
+    } catch {
+      setError('Could not copy to clipboard. Share the code manually.');
+    }
+  };
+
+  const handleRevokeInvite = async (inviteId: string) => {
+    if (!bakeryId) return;
+    setError(null);
+
+    const { error: delErr } = await supabase
+      .from('bakery_invites')
+      .delete()
+      .eq('id', inviteId)
+      .eq('bakery_id', bakeryId);
+
+    if (delErr) {
+      setError(delErr.message);
+      return;
+    }
+
+    setInvites((prev) => prev.filter((i) => i.id !== inviteId));
+    setStatusMsg('Invite revoked.');
+  };
+
   return (
     <main className="min-h-screen bg-stone-950 text-stone-100 p-4 md:p-8">
       <div className="max-w-5xl mx-auto space-y-6">
@@ -354,7 +466,7 @@ export default function SettingsPage() {
               BenchOS · Bakery Settings
             </h1>
             <p className="text-sm text-stone-400">
-              Manage bakery identity, label defaults, Manager PIN security, and bench team roles.
+              Manage bakery identity, label defaults, Manager PIN security, and bench team invites.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -401,7 +513,7 @@ export default function SettingsPage() {
                   : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
               }`}
             >
-              Team ({members.length})
+              Team &amp; Invites ({members.length})
             </button>
           </div>
         </header>
@@ -431,7 +543,11 @@ export default function SettingsPage() {
                   Bakery Identity &amp; Shop Defaults
                 </h2>
                 <p className="text-xs text-stone-400">
-                  Plan: <span className="uppercase font-semibold text-amber-300">{profile.subscriptionTier}</span> ({profile.subscriptionStatus})
+                  Plan:{' '}
+                  <span className="uppercase font-semibold text-amber-300">
+                    {profile.subscriptionTier}
+                  </span>{' '}
+                  ({profile.subscriptionStatus})
                 </p>
               </div>
               <button
@@ -660,111 +776,220 @@ export default function SettingsPage() {
             </div>
           </section>
         ) : (
-          /* TAB 3: TEAM & KIOSK DEVICES */
-          <section className="bg-stone-900 border border-stone-800 rounded-xl p-6 space-y-4">
-            <div className="border-b border-stone-800 pb-3">
-              <h2 className="text-lg font-semibold text-stone-100">
-                Team Members &amp; Bench Kiosks
-              </h2>
-              <p className="text-xs text-stone-400">
-                Set display names (used automatically on Shift Notes) and assign roles.
-              </p>
-            </div>
-
-            {members.length === 0 ? (
-              <p className="text-sm text-stone-400">
-                No team members found for this bakery yet.
-              </p>
-            ) : (
-              <div className="space-y-3">
-                {members.map((member) => {
-                  const isMe = member.userId === currentUserId;
-                  return (
-                    <div
-                      key={member.id}
-                      className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end bg-stone-950 border border-stone-800 rounded-lg p-3.5"
-                    >
-                      <div className="md:col-span-4">
-                        <label className="block text-xs text-stone-400 mb-1">
-                          Display Name {isMe ? '(You)' : ''}
-                        </label>
-                        <input
-                          type="text"
-                          placeholder="e.g., Head Baker"
-                          value={member.displayName}
-                          onChange={(e) =>
-                            setMembers((prev) =>
-                              prev.map((m) =>
-                                m.id === member.id
-                                  ? { ...m, displayName: e.target.value }
-                                  : m
-                              )
-                            )
-                          }
-                          className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                        />
-                      </div>
-
-                      <div className="md:col-span-3">
-                        <label className="block text-xs text-stone-400 mb-1">
-                          Role
-                        </label>
-                        <select
-                          value={member.role}
-                          onChange={(e) =>
-                            setMembers((prev) =>
-                              prev.map((m) =>
-                                m.id === member.id
-                                  ? { ...m, role: normalizeRole(e.target.value) }
-                                  : m
-                              )
-                            )
-                          }
-                          className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                        >
-                          <option value="owner">Owner</option>
-                          <option value="manager">Manager</option>
-                          <option value="bench_kiosk">Bench Kiosk</option>
-                        </select>
-                      </div>
-
-                      <div className="md:col-span-3">
-                        <label className="block text-xs text-stone-400 mb-1">
-                          Kiosk Device Label (Opt.)
-                        </label>
-                        <input
-                          type="text"
-                          placeholder="e.g., Shaping Bench iPad"
-                          value={member.kioskDeviceLabel}
-                          onChange={(e) =>
-                            setMembers((prev) =>
-                              prev.map((m) =>
-                                m.id === member.id
-                                  ? { ...m, kioskDeviceLabel: e.target.value }
-                                  : m
-                              )
-                            )
-                          }
-                          className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                        />
-                      </div>
-
-                      <div className="md:col-span-2 text-right">
-                        <button
-                          type="button"
-                          onClick={() => handleSaveMember(member)}
-                          disabled={saving}
-                          className="w-full px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-semibold text-stone-950 cursor-pointer"
-                        >
-                          Save
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+          /* TAB 3: TEAM MEMBERS & INVITES */
+          <div className="space-y-6">
+            {/* Invite Generator */}
+            <section className="bg-stone-900 border border-amber-500/40 rounded-xl p-6 space-y-4">
+              <div className="border-b border-stone-800 pb-3">
+                <h2 className="text-lg font-semibold text-amber-400">
+                  Invite Bakers &amp; Bench Kiosks
+                </h2>
+                <p className="text-xs text-stone-400">
+                  Generate a 7-day invite link to text, email, or open directly on a shared kitchen tablet.
+                </p>
               </div>
-            )}
-          </section>
+
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                <div className="md:col-span-5">
+                  <label className="block text-xs text-stone-400 mb-1">
+                    Baker Name or Kiosk Label (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g., AM Baker or Shaping Bench iPad"
+                    value={inviteLabel}
+                    onChange={(e) => setInviteLabel(e.target.value)}
+                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+                <div className="md:col-span-4">
+                  <label className="block text-xs text-stone-400 mb-1">
+                    Assigned Role
+                  </label>
+                  <select
+                    value={inviteRole}
+                    onChange={(e) =>
+                      setInviteRole(normalizeRole(e.target.value))
+                    }
+                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100"
+                  >
+                    <option value="bench_kiosk">Bench Kiosk / Baker</option>
+                    <option value="manager">Manager</option>
+                  </select>
+                </div>
+                <div className="md:col-span-3">
+                  <button
+                    type="button"
+                    onClick={handleCreateInvite}
+                    disabled={saving}
+                    className="w-full py-2 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
+                  >
+                    {saving ? 'Creating...' : '+ Generate Link'}
+                  </button>
+                </div>
+              </div>
+
+              {invites.length > 0 && (
+                <div className="pt-2 space-y-2">
+                  <div className="text-xs uppercase tracking-wider text-stone-400 font-semibold">
+                    Pending Invites ({invites.length})
+                  </div>
+                  <div className="divide-y divide-stone-800 border border-stone-800 rounded-lg bg-stone-950">
+                    {invites.map((inv) => (
+                      <div
+                        key={inv.id}
+                        className="p-3 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <span className="font-mono text-sm font-bold text-amber-300">
+                            {inv.code}
+                          </span>
+                          <span className="text-[11px] uppercase px-2 py-0.5 rounded bg-stone-800 text-stone-300">
+                            {inv.role.replace('_', ' ')}
+                          </span>
+                          {inv.label && (
+                            <span className="text-xs text-stone-300">
+                              {inv.label}
+                            </span>
+                          )}
+                          <span className="text-xs text-stone-500">
+                            · Expires {formatShortDate(inv.expiresAt)}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyInviteLink(inv.code)}
+                            className="px-3 py-1 rounded bg-stone-800 hover:bg-stone-700 text-xs font-medium text-amber-300 cursor-pointer"
+                          >
+                            {copiedCode === inv.code
+                              ? 'Copied Link!'
+                              : 'Copy Join Link'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRevokeInvite(inv.id)}
+                            className="px-2.5 py-1 rounded bg-stone-900 hover:bg-red-950 border border-stone-800 text-xs text-stone-400 hover:text-red-300 cursor-pointer"
+                          >
+                            Revoke
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Active Team Members */}
+            <section className="bg-stone-900 border border-stone-800 rounded-xl p-6 space-y-4">
+              <div className="border-b border-stone-800 pb-3">
+                <h2 className="text-lg font-semibold text-stone-100">
+                  Active Team Members &amp; Bench Kiosks
+                </h2>
+                <p className="text-xs text-stone-400">
+                  Set display names (used automatically on Shift Notes) and manage roles.
+                </p>
+              </div>
+
+              {members.length === 0 ? (
+                <p className="text-sm text-stone-400">
+                  No team members found for this bakery yet.
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {members.map((member) => {
+                    const isMe = member.userId === currentUserId;
+                    return (
+                      <div
+                        key={member.id}
+                        className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end bg-stone-950 border border-stone-800 rounded-lg p-3.5"
+                      >
+                        <div className="md:col-span-4">
+                          <label className="block text-xs text-stone-400 mb-1">
+                            Display Name {isMe ? '(You)' : ''}
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="e.g., Head Baker"
+                            value={member.displayName}
+                            onChange={(e) =>
+                              setMembers((prev) =>
+                                prev.map((m) =>
+                                  m.id === member.id
+                                    ? { ...m, displayName: e.target.value }
+                                    : m
+                                )
+                              )
+                            }
+                            className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                          />
+                        </div>
+
+                        <div className="md:col-span-3">
+                          <label className="block text-xs text-stone-400 mb-1">
+                            Role
+                          </label>
+                          <select
+                            value={member.role}
+                            onChange={(e) =>
+                              setMembers((prev) =>
+                                prev.map((m) =>
+                                  m.id === member.id
+                                    ? {
+                                        ...m,
+                                        role: normalizeRole(e.target.value),
+                                      }
+                                    : m
+                                )
+                              )
+                            }
+                            className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                          >
+                            <option value="owner">Owner</option>
+                            <option value="manager">Manager</option>
+                            <option value="bench_kiosk">Bench Kiosk</option>
+                          </select>
+                        </div>
+
+                        <div className="md:col-span-3">
+                          <label className="block text-xs text-stone-400 mb-1">
+                            Kiosk Device Label (Opt.)
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="e.g., Shaping Bench iPad"
+                            value={member.kioskDeviceLabel}
+                            onChange={(e) =>
+                              setMembers((prev) =>
+                                prev.map((m) =>
+                                  m.id === member.id
+                                    ? { ...m, kioskDeviceLabel: e.target.value }
+                                    : m
+                                )
+                              )
+                            }
+                            className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                          />
+                        </div>
+
+                        <div className="md:col-span-2 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSaveMember(member)}
+                            disabled={saving}
+                            className="w-full px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-semibold text-stone-950 cursor-pointer"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
         )}
       </div>
     </main>
