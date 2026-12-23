@@ -2,67 +2,50 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
-import { calculateSubRecipeCostPerGram } from '@/lib/math/costing';
 import {
   AdditionCalcMode,
   AdditionStage,
-  CostInputMode,
-  IngredientCostRecord,
-  SubRecipeRecord,
   roundTo,
 } from '@/lib/math/types';
 
-type ActiveTab = 'sub_recipes' | 'sku_additions';
-type AdditionSourceType = 'ingredient' | 'sub_recipe';
+type ActiveTab = 'builder' | 'attach';
 
-interface SimpleIngredient {
+interface IngredientOption {
   id: string;
   nameEn: string;
   nameEs: string | null;
-}
-
-interface SimpleMotherDough {
-  id: string;
-  nameEn: string;
-}
-
-interface SimpleSku {
-  id: string;
-  motherDoughId: string;
-  nameEn: string;
-  nameEs: string | null;
-  unitRawWeightG: number;
-  bakeLossPct: number;
-}
-
-interface LoadedSubRecipe extends SubRecipeRecord {
-  notes: string;
 }
 
 interface SubRecipeLineDraft {
-  localKey: string;
+  tempId: string;
   ingredientId: string;
   weightG: number;
 }
 
-interface SkuAdditionDraft {
-  localKey: string;
-  sourceType: AdditionSourceType;
-  ingredientId: string;
-  subRecipeId: string;
+interface SubRecipeItem {
+  id: string;
+  nameEn: string;
+  nameEs: string;
+  prepOffsetDays: number;
+  yieldWeightG: number;
+  lines: SubRecipeLineDraft[];
+}
+
+interface SkuOption {
+  id: string;
+  nameEn: string;
+  unitRawWeightG: number;
+}
+
+interface SkuAdditionItem {
+  id: string;
+  skuId: string;
+  ingredientId: string | null;
+  subRecipeId: string | null;
   calcMode: AdditionCalcMode;
   amount: number;
   stage: AdditionStage;
   prepOffsetDays: number;
-}
-
-function makeKey(prefix: string): string {
-  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function toDbPrepOffset(daysBeforeBake: number): number {
-  const clean = Math.max(0, Math.round(daysBeforeBake));
-  return clean === 0 ? 0 : -clean;
 }
 
 function normalizeCalcMode(val: string | null | undefined): AdditionCalcMode {
@@ -74,25 +57,14 @@ function normalizeAdditionStage(val: string | null | undefined): AdditionStage {
   return 'fold_in';
 }
 
-function normalizeCostMode(val: string | null | undefined): CostInputMode {
-  return val === 'per_50lb_bag' ? 'per_50lb_bag' : 'per_kg';
+function formatStageLabel(stage: AdditionStage): string {
+  if (stage === 'filling') return 'Filling';
+  if (stage === 'topping') return 'Topping';
+  return 'Fold-In';
 }
 
-function formatMoney(value: number, decimals = 2): string {
-  const safe = Number.isFinite(value) ? value : 0;
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency: 'USD',
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  }).format(safe);
-}
-
-function formatWeight(grams: number): string {
-  if (grams >= 1000) {
-    return `${(grams / 1000).toFixed(2)} kg`;
-  }
-  return `${roundTo(grams, 1).toLocaleString()} g`;
+function makeTempId(): string {
+  return `line_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function DecimalInput({
@@ -151,7 +123,7 @@ function DecimalInput({
           }
         }}
         className={`w-full rounded-md bg-stone-950 border border-stone-700 py-1.5 pl-2.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500 ${
-          suffix ? 'pr-7' : 'pr-2.5'
+          suffix ? 'pr-8' : 'pr-2.5'
         }`}
       />
       {suffix && (
@@ -167,90 +139,69 @@ export default function SubRecipesPage() {
   const supabase = useMemo(() => createClient(), []);
 
   const [bakeryId, setBakeryId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('sub_recipes');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('builder');
 
-  const [ingredients, setIngredients] = useState<SimpleIngredient[]>([]);
-  const [costsByIngredientId, setCostsByIngredientId] = useState<
-    Record<string, IngredientCostRecord>
-  >({});
-  const [motherDoughs, setMotherDoughs] = useState<SimpleMotherDough[]>([]);
-  const [skus, setSkus] = useState<SimpleSku[]>([]);
-  const [subRecipes, setSubRecipes] = useState<LoadedSubRecipe[]>([]);
-  const [additionsBySkuId, setAdditionsBySkuId] = useState<
-    Record<string, SkuAdditionDraft[]>
-  >({});
+  // Master data
+  const [ingredients, setIngredients] = useState<IngredientOption[]>([]);
+  const [subRecipes, setSubRecipes] = useState<SubRecipeItem[]>([]);
+  const [skus, setSkus] = useState<SkuOption[]>([]);
+  const [additions, setAdditions] = useState<SkuAdditionItem[]>([]);
 
-  // Sub-Recipe Editor State
+  // Sub-Recipe Builder state
   const [editingSubId, setEditingSubId] = useState<string | null>(null);
-  const [subNameEn, setSubNameEn] = useState('');
-  const [subNameEs, setSubNameEs] = useState('');
-  const [subPrepOffsetDays, setSubPrepOffsetDays] = useState(1);
-  const [subYieldWeightG, setSubYieldWeightG] = useState(0);
-  const [autoSyncYield, setAutoSyncYield] = useState(true);
-  const [subNotes, setSubNotes] = useState('');
-  const [subLines, setSubLines] = useState<SubRecipeLineDraft[]>([]);
+  const [nameEn, setNameEn] = useState<string>('');
+  const [nameEs, setNameEs] = useState<string>('');
+  const [prepOffsetDays, setPrepOffsetDays] = useState<number>(1);
+  const [yieldOverrideG, setYieldOverrideG] = useState<number>(0);
+  const [lines, setLines] = useState<SubRecipeLineDraft[]>([]);
 
-  // SKU Additions & New SKU State
+  // SKU Attachment state (with search filter for 80+ SKU catalogs)
+  const [skuSearch, setSkuSearch] = useState<string>('');
   const [selectedSkuId, setSelectedSkuId] = useState<string>('');
-  const [currentAdditions, setCurrentAdditions] = useState<SkuAdditionDraft[]>(
-    []
-  );
-  const [showNewSkuForm, setShowNewSkuForm] = useState(false);
-  const [newSkuNameEn, setNewSkuNameEn] = useState('');
-  const [newSkuNameEs, setNewSkuNameEs] = useState('');
-  const [newSkuMotherDoughId, setNewSkuMotherDoughId] = useState('');
-  const [newSkuRawWeightG, setNewSkuRawWeightG] = useState(120);
-  const [newSkuBakeLossPct, setNewSkuBakeLossPct] = useState(12);
+  const [attachSourceType, setAttachSourceType] = useState<
+    'sub_recipe' | 'ingredient'
+  >('sub_recipe');
+  const [attachSubRecipeId, setAttachSubRecipeId] = useState<string>('');
+  const [attachIngredientId, setAttachIngredientId] = useState<string>('');
+  const [attachStage, setAttachStage] = useState<AdditionStage>('filling');
+  const [attachCalcMode, setAttachCalcMode] =
+    useState<AdditionCalcMode>('fixed_g_per_unit');
+  const [attachAmount, setAttachAmount] = useState<number>(30);
+  const [attachPrepOffset, setAttachPrepOffset] = useState<number>(0);
 
-  // Status
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  // UI state
+  const [loading, setLoading] = useState<boolean>(true);
+  const [saving, setSaving] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadSubRecipeIntoEditor = (sub: LoadedSubRecipe) => {
+  const loadSubRecipeIntoEditor = (sub: SubRecipeItem) => {
     setEditingSubId(sub.id);
-    setSubNameEn(sub.nameEn);
-    setSubNameEs(sub.nameEs ?? '');
-    setSubPrepOffsetDays(Math.abs(sub.prepOffsetDays));
-    setSubYieldWeightG(sub.yieldWeightG);
-    const sumLines = sub.lines.reduce((s, l) => s + l.weightG, 0);
-    setAutoSyncYield(Math.abs(sumLines - sub.yieldWeightG) < 0.5);
-    setSubNotes(sub.notes);
-    setSubLines(
+    setNameEn(sub.nameEn);
+    setNameEs(sub.nameEs);
+    setPrepOffsetDays(sub.prepOffsetDays);
+    setYieldOverrideG(sub.yieldWeightG);
+    setLines(
       sub.lines.length > 0
-        ? sub.lines.map((l) => ({
-            localKey: makeKey('srl'),
-            ingredientId: l.ingredientId,
-            weightG: l.weightG,
-          }))
-        : [
-            {
-              localKey: makeKey('srl'),
-              ingredientId: ingredients[0]?.id ?? '',
-              weightG: 0,
-            },
-          ]
+        ? sub.lines.map((l) => ({ ...l }))
+        : ingredients.length > 0
+        ? [{ tempId: makeTempId(), ingredientId: ingredients[0].id, weightG: 0 }]
+        : []
     );
     setStatusMsg(null);
     setError(null);
   };
 
-  const resetNewSubRecipe = (firstIngId?: string) => {
+  const resetNewSubRecipe = (defaultIngId?: string) => {
     setEditingSubId(null);
-    setSubNameEn('');
-    setSubNameEs('');
-    setSubPrepOffsetDays(1);
-    setSubYieldWeightG(0);
-    setAutoSyncYield(true);
-    setSubNotes('');
-    setSubLines([
-      {
-        localKey: makeKey('srl'),
-        ingredientId: firstIngId ?? ingredients[0]?.id ?? '',
-        weightG: 0,
-      },
-    ]);
+    setNameEn('');
+    setNameEs('');
+    setPrepOffsetDays(1);
+    setYieldOverrideG(0);
+    const firstId = defaultIngId ?? ingredients[0]?.id ?? '';
+    setLines(
+      firstId ? [{ tempId: makeTempId(), ingredientId: firstId, weightG: 0 }] : []
+    );
     setStatusMsg(null);
     setError(null);
   };
@@ -279,198 +230,142 @@ export default function SubRecipesPage() {
         const activeBakeryId = String(resolvedBakeryId);
         setBakeryId(activeBakeryId);
 
-        const [
-          ingRes,
-          costRes,
-          doughRes,
-          skuRes,
-          subRes,
-          subLineRes,
-          addRes,
-        ] = await Promise.all([
-          supabase
-            .from('ingredients')
-            .select('id, name_en, name_es')
-            .eq('bakery_id', activeBakeryId)
-            .order('name_en', { ascending: true }),
-          supabase
-            .from('ingredient_costs')
-            .select('ingredient_id, cost_per_kg, cost_input_mode')
-            .eq('bakery_id', activeBakeryId),
-          supabase
-            .from('mother_doughs')
-            .select('id, name_en')
-            .eq('bakery_id', activeBakeryId)
-            .order('name_en', { ascending: true }),
-          supabase
-            .from('skus')
-            .select(
-              'id, mother_dough_id, name_en, name_es, unit_raw_weight_g, bake_loss_pct, active'
-            )
-            .eq('bakery_id', activeBakeryId)
-            .order('name_en', { ascending: true }),
-          supabase
-            .from('sub_recipes')
-            .select('id, name_en, name_es, prep_offset_days, yield_weight_g, notes')
-            .eq('bakery_id', activeBakeryId)
-            .order('name_en', { ascending: true }),
-          supabase
-            .from('sub_recipe_lines')
-            .select('sub_recipe_id, ingredient_id, weight_g, sort_order')
-            .eq('bakery_id', activeBakeryId)
-            .order('sort_order', { ascending: true }),
-          supabase
-            .from('sku_additions')
-            .select(
-              'id, sku_id, ingredient_id, sub_recipe_id, calc_mode, amount, stage, prep_offset_days, sort_order'
-            )
-            .eq('bakery_id', activeBakeryId)
-            .order('sort_order', { ascending: true }),
-        ]);
+        const [ingRes, subRes, subLinesRes, skusRes, addRes] =
+          await Promise.all([
+            supabase
+              .from('ingredients')
+              .select('id, name_en, name_es')
+              .eq('bakery_id', activeBakeryId)
+              .order('name_en', { ascending: true }),
+            supabase
+              .from('sub_recipes')
+              .select('id, name_en, name_es, prep_offset_days, yield_weight_g')
+              .eq('bakery_id', activeBakeryId)
+              .order('name_en', { ascending: true }),
+            supabase
+              .from('sub_recipe_lines')
+              .select('id, sub_recipe_id, ingredient_id, weight_g, sort_order')
+              .eq('bakery_id', activeBakeryId)
+              .order('sort_order', { ascending: true }),
+            supabase
+              .from('skus')
+              .select('id, name_en, unit_raw_weight_g, active')
+              .eq('bakery_id', activeBakeryId)
+              .order('name_en', { ascending: true }),
+            supabase
+              .from('sku_additions')
+              .select(
+                'id, sku_id, ingredient_id, sub_recipe_id, calc_mode, amount, stage, prep_offset_days, sort_order'
+              )
+              .eq('bakery_id', activeBakeryId)
+              .order('sort_order', { ascending: true }),
+          ]);
 
         if (!active) return;
 
         const firstErr =
           ingRes.error ||
-          costRes.error ||
-          doughRes.error ||
-          skuRes.error ||
           subRes.error ||
-          subLineRes.error ||
+          subLinesRes.error ||
+          skusRes.error ||
           addRes.error;
-
         if (firstErr) throw new Error(firstErr.message);
 
-        const loadedIngs: SimpleIngredient[] = (ingRes.data ?? []).map((r) => ({
-          id: r.id,
-          nameEn: r.name_en,
-          nameEs: r.name_es ?? null,
-        }));
-
-        const loadedCosts: Record<string, IngredientCostRecord> = {};
-        for (const row of costRes.data ?? []) {
-          loadedCosts[row.ingredient_id] = {
-            ingredientId: row.ingredient_id,
-            costPerKg: Number(row.cost_per_kg ?? 0),
-            costInputMode: normalizeCostMode(row.cost_input_mode),
-          };
-        }
-
-        const loadedDoughs: SimpleMotherDough[] = (doughRes.data ?? []).map(
-          (d) => ({
-            id: d.id,
-            nameEn: d.name_en,
+        const loadedIngredients: IngredientOption[] = (ingRes.data ?? []).map(
+          (r) => ({
+            id: r.id,
+            nameEn: r.name_en,
+            nameEs: r.name_es ?? null,
           })
         );
 
-        const loadedSkus: SimpleSku[] = (skuRes.data ?? [])
-          .filter((s) => s.active !== false)
-          .map((s) => ({
-            id: s.id,
-            motherDoughId: s.mother_dough_id,
-            nameEn: s.name_en,
-            nameEs: s.name_es ?? null,
-            unitRawWeightG: Number(s.unit_raw_weight_g ?? 900),
-            bakeLossPct: Number(s.bake_loss_pct ?? 12),
-          }));
-
-        const linesBySub = new Map<
-          string,
-          Array<{ ingredientId: string; weightG: number }>
-        >();
-        for (const row of subLineRes.data ?? []) {
+        const linesBySub = new Map<string, SubRecipeLineDraft[]>();
+        for (const row of subLinesRes.data ?? []) {
           const list = linesBySub.get(row.sub_recipe_id) ?? [];
           list.push({
+            tempId: row.id ?? makeTempId(),
             ingredientId: row.ingredient_id,
             weightG: Number(row.weight_g ?? 0),
           });
           linesBySub.set(row.sub_recipe_id, list);
         }
 
-        const loadedSubs: LoadedSubRecipe[] = (subRes.data ?? []).map((s) => ({
+        const loadedSubs: SubRecipeItem[] = (subRes.data ?? []).map((s) => ({
           id: s.id,
           nameEn: s.name_en,
-          nameEs: s.name_es ?? null,
+          nameEs: s.name_es ?? '',
           prepOffsetDays: Math.abs(Number(s.prep_offset_days ?? 0)),
           yieldWeightG: Number(s.yield_weight_g ?? 0),
-          notes: s.notes ?? '',
           lines: linesBySub.get(s.id) ?? [],
         }));
 
-        const loadedAdds: Record<string, SkuAdditionDraft[]> = {};
-        for (const row of addRes.data ?? []) {
-          const list = loadedAdds[row.sku_id] ?? [];
-          const isSub = Boolean(row.sub_recipe_id && !row.ingredient_id);
-          list.push({
-            localKey: row.id || makeKey('add'),
-            sourceType: isSub ? 'sub_recipe' : 'ingredient',
-            ingredientId: row.ingredient_id ?? '',
-            subRecipeId: row.sub_recipe_id ?? '',
-            calcMode: normalizeCalcMode(row.calc_mode),
-            amount: Number(row.amount ?? 0),
-            stage: normalizeAdditionStage(row.stage),
-            prepOffsetDays: Math.abs(Number(row.prep_offset_days ?? 0)),
-          });
-          loadedAdds[row.sku_id] = list;
-        }
+        const loadedSkus: SkuOption[] = (skusRes.data ?? [])
+          .filter((s) => s.active !== false)
+          .map((s) => ({
+            id: s.id,
+            nameEn: s.name_en,
+            unitRawWeightG: Number(s.unit_raw_weight_g ?? 0),
+          }));
 
-        setIngredients(loadedIngs);
-        setCostsByIngredientId(loadedCosts);
-        setMotherDoughs(loadedDoughs);
-        setSkus(loadedSkus);
+        const loadedAdditions: SkuAdditionItem[] = (addRes.data ?? []).map(
+          (a) => ({
+            id: a.id,
+            skuId: a.sku_id,
+            ingredientId: a.ingredient_id ?? null,
+            subRecipeId: a.sub_recipe_id ?? null,
+            calcMode: normalizeCalcMode(a.calc_mode),
+            amount: Number(a.amount ?? 0),
+            stage: normalizeAdditionStage(a.stage),
+            prepOffsetDays: Math.abs(Number(a.prep_offset_days ?? 0)),
+          })
+        );
+
+        setIngredients(loadedIngredients);
         setSubRecipes(loadedSubs);
-        setAdditionsBySkuId(loadedAdds);
-
-        if (loadedDoughs.length > 0) {
-          setNewSkuMotherDoughId(loadedDoughs[0].id);
-        }
+        setSkus(loadedSkus);
+        setAdditions(loadedAdditions);
 
         if (loadedSubs.length > 0) {
-          const first = loadedSubs[0];
-          setEditingSubId(first.id);
-          setSubNameEn(first.nameEn);
-          setSubNameEs(first.nameEs ?? '');
-          setSubPrepOffsetDays(Math.abs(first.prepOffsetDays));
-          setSubYieldWeightG(first.yieldWeightG);
-          const sumLines = first.lines.reduce((s, l) => s + l.weightG, 0);
-          setAutoSyncYield(Math.abs(sumLines - first.yieldWeightG) < 0.5);
-          setSubNotes(first.notes);
-          setSubLines(
-            first.lines.length > 0
-              ? first.lines.map((l) => ({
-                  localKey: makeKey('srl'),
-                  ingredientId: l.ingredientId,
-                  weightG: l.weightG,
-                }))
-              : [
+          setEditingSubId(loadedSubs[0].id);
+          setNameEn(loadedSubs[0].nameEn);
+          setNameEs(loadedSubs[0].nameEs);
+          setPrepOffsetDays(loadedSubs[0].prepOffsetDays);
+          setYieldOverrideG(loadedSubs[0].yieldWeightG);
+          setLines(
+            loadedSubs[0].lines.length > 0
+              ? loadedSubs[0].lines.map((l) => ({ ...l }))
+              : loadedIngredients.length > 0
+              ? [
                   {
-                    localKey: makeKey('srl'),
-                    ingredientId: loadedIngs[0]?.id ?? '',
+                    tempId: makeTempId(),
+                    ingredientId: loadedIngredients[0].id,
                     weightG: 0,
                   },
                 ]
+              : []
           );
-        } else {
-          setSubLines([
+          setAttachSubRecipeId(loadedSubs[0].id);
+        } else if (loadedIngredients.length > 0) {
+          setLines([
             {
-              localKey: makeKey('srl'),
-              ingredientId: loadedIngs[0]?.id ?? '',
+              tempId: makeTempId(),
+              ingredientId: loadedIngredients[0].id,
               weightG: 0,
             },
           ]);
         }
 
+        if (loadedIngredients.length > 0) {
+          setAttachIngredientId(loadedIngredients[0].id);
+        }
+
         if (loadedSkus.length > 0) {
-          const firstSkuId = loadedSkus[0].id;
-          setSelectedSkuId(firstSkuId);
-          setCurrentAdditions(loadedAdds[firstSkuId] ?? []);
+          setSelectedSkuId(loadedSkus[0].id);
         }
       } catch (err) {
         if (!active) return;
         setError(
-          err instanceof Error
-            ? err.message
-            : 'Failed to load sub-recipes and SKU additions.'
+          err instanceof Error ? err.message : 'Failed to load sub-recipes.'
         );
       } finally {
         if (active) setLoading(false);
@@ -478,108 +373,121 @@ export default function SubRecipesPage() {
     }
 
     loadAll();
-    return () => {
-      active = false;
-    };
   }, [supabase]);
 
-  const totalDraftInputWeightG = useMemo(
-    () => subLines.reduce((sum, l) => sum + (l.weightG || 0), 0),
-    [subLines]
-  );
-
-  const effectiveDraftYieldG = autoSyncYield
-    ? totalDraftInputWeightG
-    : subYieldWeightG;
-
-  const draftSubCostStats = useMemo(() => {
-    const batchCost = subLines.reduce((sum, l) => {
-      const perG = (costsByIngredientId[l.ingredientId]?.costPerKg ?? 0) / 1000;
-      return sum + (l.weightG || 0) * perG;
-    }, 0);
-    const perG =
-      effectiveDraftYieldG > 0 ? batchCost / effectiveDraftYieldG : 0;
-    return {
-      batchCost,
-      perKg: perG * 1000,
-      perG,
-    };
-  }, [subLines, costsByIngredientId, effectiveDraftYieldG]);
+  const ingredientsById = useMemo(() => {
+    const map: Record<string, IngredientOption> = {};
+    for (const ing of ingredients) map[ing.id] = ing;
+    return map;
+  }, [ingredients]);
 
   const subRecipesById = useMemo(() => {
-    const map: Record<string, LoadedSubRecipe> = {};
-    for (const s of subRecipes) map[s.id] = s;
+    const map: Record<string, SubRecipeItem> = {};
+    for (const sub of subRecipes) map[sub.id] = sub;
     return map;
   }, [subRecipes]);
 
-  const selectedSku = useMemo(
-    () => skus.find((s) => s.id === selectedSkuId) ?? null,
-    [skus, selectedSkuId]
+  const filteredSkus = useMemo(() => {
+    const q = skuSearch.trim().toLowerCase();
+    if (!q) return skus;
+    return skus.filter((s) => s.nameEn.toLowerCase().includes(q));
+  }, [skus, skuSearch]);
+
+  // Keep selectedSkuId synced if the search filter narrows out the current selection
+  useEffect(() => {
+    if (
+      filteredSkus.length > 0 &&
+      !filteredSkus.some((s) => s.id === selectedSkuId)
+    ) {
+      setSelectedSkuId(filteredSkus[0].id);
+    }
+  }, [filteredSkus, selectedSkuId]);
+
+  const selectedSkuAdditions = useMemo(
+    () => additions.filter((a) => a.skuId === selectedSkuId),
+    [additions, selectedSkuId]
   );
 
-  const handleSelectSku = (skuId: string) => {
-    setSelectedSkuId(skuId);
-    setCurrentAdditions(additionsBySkuId[skuId] ?? []);
-    setStatusMsg(null);
-    setError(null);
+  const computedLineSumG = useMemo(
+    () =>
+      roundTo(
+        lines.reduce((sum, l) => sum + Math.max(0, l.weightG), 0),
+        1
+      ),
+    [lines]
+  );
+
+  const effectiveYieldG =
+    yieldOverrideG > 0 ? yieldOverrideG : computedLineSumG;
+
+  const handleAddLine = () => {
+    if (ingredients.length === 0) return;
+    setLines((prev) => [
+      ...prev,
+      { tempId: makeTempId(), ingredientId: ingredients[0].id, weightG: 0 },
+    ]);
   };
 
   const handleSaveSubRecipe = async () => {
     if (!bakeryId) return;
-    const trimmedName = subNameEn.trim();
-    if (!trimmedName) {
-      setError('Enter a name for the sub-recipe before saving.');
+    const cleanName = nameEn.trim();
+    if (!cleanName) {
+      setError('Enter a sub-recipe name before saving.');
       return;
     }
 
-    const validLines = subLines.filter(
-      (l) => l.ingredientId && l.weightG > 0
-    );
+    const validLines = lines.filter((l) => l.ingredientId && l.weightG > 0);
     if (validLines.length === 0) {
       setError('Add at least one ingredient with a weight greater than 0g.');
       return;
     }
-
-    const finalYield =
-      effectiveDraftYieldG > 0 ? effectiveDraftYieldG : totalDraftInputWeightG;
 
     setSaving(true);
     setError(null);
     setStatusMsg(null);
 
     try {
-      let savedId = editingSubId;
-      const cleanLeadDays = Math.max(0, Math.round(subPrepOffsetDays));
-      const payload = {
-        name_en: trimmedName,
-        name_es: subNameEs.trim() || null,
-        prep_offset_days: toDbPrepOffset(cleanLeadDays),
-        yield_weight_g: roundTo(finalYield, 2),
-        notes: subNotes.trim() || null,
-      };
+      const finalYieldG =
+        yieldOverrideG > 0
+          ? yieldOverrideG
+          : roundTo(
+              validLines.reduce((sum, l) => sum + l.weightG, 0),
+              1
+            );
 
-      if (savedId) {
+      let subId = editingSubId;
+
+      if (subId) {
         const { error: updErr } = await supabase
           .from('sub_recipes')
-          .update(payload)
-          .eq('id', savedId)
+          .update({
+            name_en: cleanName,
+            name_es: nameEs.trim() || null,
+            prep_offset_days: Math.max(0, Math.round(prepOffsetDays)),
+            yield_weight_g: finalYieldG,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', subId)
           .eq('bakery_id', bakeryId);
 
         if (updErr) throw new Error(updErr.message);
 
-        const { error: delErr } = await supabase
+        const { error: delLinesErr } = await supabase
           .from('sub_recipe_lines')
           .delete()
-          .eq('sub_recipe_id', savedId)
+          .eq('sub_recipe_id', subId)
           .eq('bakery_id', bakeryId);
 
-        if (delErr) throw new Error(delErr.message);
+        if (delLinesErr) throw new Error(delLinesErr.message);
       } else {
         const { data: inserted, error: insErr } = await supabase
           .from('sub_recipes')
           .insert({
             bakery_id: bakeryId,
-            ...payload,
+            name_en: cleanName,
+            name_es: nameEs.trim() || null,
+            prep_offset_days: Math.max(0, Math.round(prepOffsetDays)),
+            yield_weight_g: finalYieldG,
           })
           .select('id')
           .single();
@@ -587,34 +495,30 @@ export default function SubRecipesPage() {
         if (insErr || !inserted) {
           throw new Error(insErr?.message || 'Failed to create sub-recipe.');
         }
-        savedId = inserted.id;
+        subId = inserted.id;
       }
 
-      const lineRows = validLines.map((l, idx) => ({
+      const linePayloads = validLines.map((l, idx) => ({
         bakery_id: bakeryId,
-        sub_recipe_id: savedId,
+        sub_recipe_id: subId!,
         ingredient_id: l.ingredientId,
-        weight_g: roundTo(l.weightG, 2),
+        weight_g: l.weightG,
         sort_order: idx,
       }));
 
       const { error: linesInsErr } = await supabase
         .from('sub_recipe_lines')
-        .insert(lineRows);
+        .insert(linePayloads);
 
       if (linesInsErr) throw new Error(linesInsErr.message);
 
-      const savedSub: LoadedSubRecipe = {
-        id: savedId!,
-        nameEn: trimmedName,
-        nameEs: subNameEs.trim() || null,
-        prepOffsetDays: cleanLeadDays,
-        yieldWeightG: roundTo(finalYield, 2),
-        notes: subNotes.trim(),
-        lines: validLines.map((l) => ({
-          ingredientId: l.ingredientId,
-          weightG: roundTo(l.weightG, 2),
-        })),
+      const savedSub: SubRecipeItem = {
+        id: subId!,
+        nameEn: cleanName,
+        nameEs: nameEs.trim(),
+        prepOffsetDays: Math.max(0, Math.round(prepOffsetDays)),
+        yieldWeightG: finalYieldG,
+        lines: validLines,
       };
 
       setSubRecipes((prev) => {
@@ -625,8 +529,11 @@ export default function SubRecipesPage() {
         return next.sort((a, b) => a.nameEn.localeCompare(b.nameEn));
       });
       setEditingSubId(savedSub.id);
-      setSubYieldWeightG(savedSub.yieldWeightG);
-      setStatusMsg(`Saved "${savedSub.nameEn}"!`);
+      setYieldOverrideG(finalYieldG);
+      if (!attachSubRecipeId) {
+        setAttachSubRecipeId(savedSub.id);
+      }
+      setStatusMsg(`Saved "${savedSub.nameEn}" (${finalYieldG}g yield).`);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Failed to save sub-recipe.'
@@ -638,29 +545,32 @@ export default function SubRecipesPage() {
 
   const handleDeleteSubRecipe = async () => {
     if (!bakeryId || !editingSubId) return;
-    if (!window.confirm('Delete this sub-recipe and its lines?')) return;
+    if (
+      !window.confirm(
+        'Delete this sub-recipe? Any SKU links using it will also be removed.'
+      )
+    ) {
+      return;
+    }
 
     setSaving(true);
     setError(null);
     setStatusMsg(null);
 
     try {
-      const { error: delLinesErr } = await supabase
-        .from('sub_recipe_lines')
-        .delete()
-        .eq('sub_recipe_id', editingSubId)
-        .eq('bakery_id', bakeryId);
-      if (delLinesErr) throw new Error(delLinesErr.message);
-
-      const { error: delSubErr } = await supabase
+      const { error: delErr } = await supabase
         .from('sub_recipes')
         .delete()
         .eq('id', editingSubId)
         .eq('bakery_id', bakeryId);
-      if (delSubErr) throw new Error(delSubErr.message);
+
+      if (delErr) throw new Error(delErr.message);
 
       const remaining = subRecipes.filter((s) => s.id !== editingSubId);
       setSubRecipes(remaining);
+      setAdditions((prev) =>
+        prev.filter((a) => a.subRecipeId !== editingSubId)
+      );
       if (remaining.length > 0) {
         loadSubRecipeIntoEditor(remaining[0]);
       } else {
@@ -676,15 +586,18 @@ export default function SubRecipesPage() {
     }
   };
 
-  const handleCreateSku = async () => {
-    if (!bakeryId) return;
-    const trimmed = newSkuNameEn.trim();
-    if (!trimmed) {
-      setError('Enter a name for the new SKU.');
+  const handleAttachAddition = async () => {
+    if (!bakeryId || !selectedSkuId) return;
+    if (attachAmount <= 0) {
+      setError('Enter an amount greater than 0.');
       return;
     }
-    if (!newSkuMotherDoughId) {
-      setError('Select a Mother Dough for this SKU.');
+    if (attachSourceType === 'sub_recipe' && !attachSubRecipeId) {
+      setError('Select a sub-recipe to attach.');
+      return;
+    }
+    if (attachSourceType === 'ingredient' && !attachIngredientId) {
+      setError('Select an ingredient to attach.');
       return;
     }
 
@@ -694,127 +607,68 @@ export default function SubRecipesPage() {
 
     try {
       const { data: inserted, error: insErr } = await supabase
-        .from('skus')
+        .from('sku_additions')
         .insert({
           bakery_id: bakeryId,
-          mother_dough_id: newSkuMotherDoughId,
-          name_en: trimmed,
-          name_es: newSkuNameEs.trim() || null,
-          unit_raw_weight_g: Math.max(1, newSkuRawWeightG),
-          bake_loss_pct: Math.max(0, newSkuBakeLossPct),
-          is_scrap_sink: false,
-          oven_units_per_load: 1,
-          rack_units_per_pan: 1,
-          active: true,
+          sku_id: selectedSkuId,
+          sub_recipe_id:
+            attachSourceType === 'sub_recipe' ? attachSubRecipeId : null,
+          ingredient_id:
+            attachSourceType === 'ingredient' ? attachIngredientId : null,
+          stage: attachStage,
+          calc_mode: attachCalcMode,
+          amount: attachAmount,
+          prep_offset_days: Math.max(0, Math.round(attachPrepOffset)),
+          sort_order: selectedSkuAdditions.length,
         })
         .select(
-          'id, mother_dough_id, name_en, name_es, unit_raw_weight_g, bake_loss_pct'
+          'id, sku_id, ingredient_id, sub_recipe_id, calc_mode, amount, stage, prep_offset_days'
         )
         .single();
 
       if (insErr || !inserted) {
-        throw new Error(insErr?.message || 'Failed to create SKU.');
+        throw new Error(insErr?.message || 'Failed to attach addition.');
       }
 
-      const created: SimpleSku = {
+      const created: SkuAdditionItem = {
         id: inserted.id,
-        motherDoughId: inserted.mother_dough_id,
-        nameEn: inserted.name_en,
-        nameEs: inserted.name_es ?? null,
-        unitRawWeightG: Number(inserted.unit_raw_weight_g ?? 900),
-        bakeLossPct: Number(inserted.bake_loss_pct ?? 12),
+        skuId: inserted.sku_id,
+        ingredientId: inserted.ingredient_id ?? null,
+        subRecipeId: inserted.sub_recipe_id ?? null,
+        calcMode: normalizeCalcMode(inserted.calc_mode),
+        amount: Number(inserted.amount ?? 0),
+        stage: normalizeAdditionStage(inserted.stage),
+        prepOffsetDays: Math.abs(Number(inserted.prep_offset_days ?? 0)),
       };
 
-      setSkus((prev) =>
-        [...prev, created].sort((a, b) => a.nameEn.localeCompare(b.nameEn))
-      );
-      setSelectedSkuId(created.id);
-      setCurrentAdditions([]);
-      setNewSkuNameEn('');
-      setNewSkuNameEs('');
-      setShowNewSkuForm(false);
-      setStatusMsg(`Created SKU "${created.nameEn}"!`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create SKU.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleAddAdditionRow = () => {
-    const defaultToSub = subRecipes.length > 0;
-    setCurrentAdditions((prev) => [
-      ...prev,
-      {
-        localKey: makeKey('add'),
-        sourceType: defaultToSub ? 'sub_recipe' : 'ingredient',
-        ingredientId: defaultToSub ? '' : ingredients[0]?.id ?? '',
-        subRecipeId: defaultToSub ? subRecipes[0]?.id ?? '' : '',
-        calcMode: 'fixed_g_per_unit',
-        amount: 30,
-        stage: 'filling',
-        prepOffsetDays: defaultToSub
-          ? Math.abs(subRecipes[0]?.prepOffsetDays ?? 0)
-          : 0,
-      },
-    ]);
-  };
-
-  const handleSaveAdditions = async () => {
-    if (!bakeryId || !selectedSkuId) return;
-
-    const validAdds = currentAdditions.filter((a) => {
-      if (a.amount <= 0) return false;
-      if (a.sourceType === 'sub_recipe') return Boolean(a.subRecipeId);
-      return Boolean(a.ingredientId);
-    });
-
-    setSaving(true);
-    setError(null);
-    setStatusMsg(null);
-
-    try {
-      const { error: delErr } = await supabase
-        .from('sku_additions')
-        .delete()
-        .eq('sku_id', selectedSkuId)
-        .eq('bakery_id', bakeryId);
-
-      if (delErr) throw new Error(delErr.message);
-
-      if (validAdds.length > 0) {
-        const rows = validAdds.map((a, idx) => ({
-          bakery_id: bakeryId,
-          sku_id: selectedSkuId,
-          ingredient_id: a.sourceType === 'ingredient' ? a.ingredientId : null,
-          sub_recipe_id: a.sourceType === 'sub_recipe' ? a.subRecipeId : null,
-          calc_mode: a.calcMode,
-          amount: roundTo(a.amount, 2),
-          stage: a.stage,
-          prep_offset_days: toDbPrepOffset(a.prepOffsetDays),
-          sort_order: idx,
-        }));
-
-        const { error: insErr } = await supabase
-          .from('sku_additions')
-          .insert(rows);
-
-        if (insErr) throw new Error(insErr.message);
-      }
-
-      setAdditionsBySkuId((prev) => ({
-        ...prev,
-        [selectedSkuId]: validAdds,
-      }));
-      setCurrentAdditions(validAdds);
-      setStatusMsg('SKU additions saved! Labels & Bench Sheets updated.');
+      setAdditions((prev) => [...prev, created]);
+      setStatusMsg('Attached to SKU! It will now flow into Planner, Costing, and Labels.');
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : 'Failed to save SKU additions.'
+        err instanceof Error ? err.message : 'Failed to attach addition to SKU.'
       );
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleRemoveAddition = async (additionId: string) => {
+    if (!bakeryId) return;
+    setError(null);
+
+    const { error: delErr } = await supabase
+      .from('sku_additions')
+      .delete()
+      .eq('id', additionId)
+      .eq('bakery_id', bakeryId);
+
+    if (delErr) {
+      setError(delErr.message);
+      return;
+    }
+
+    setAdditions((prev) => prev.filter((a) => a.id !== additionId));
+    setStatusMsg('Removed addition from SKU.');
   };
 
   return (
@@ -824,42 +678,42 @@ export default function SubRecipesPage() {
         <header className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-800 pb-4">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-amber-400">
-              BenchOS · Sub-Recipes &amp; SKU Additions
+              BenchOS · Sub-Recipes &amp; Additions
             </h1>
             <p className="text-sm text-stone-400">
-              Build fillings, creams, and toppings, then attach them to SKUs for bench sheets and FDA labels.
+              Build fillings, glazes, and inclusions, then attach them to SKUs for automated scaling, costing, and allergen labels.
             </p>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => {
-                setActiveTab('sub_recipes');
+                setActiveTab('builder');
                 setStatusMsg(null);
                 setError(null);
               }}
               className={`px-3.5 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
-                activeTab === 'sub_recipes'
+                activeTab === 'builder'
                   ? 'bg-amber-500 text-stone-950'
                   : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
               }`}
             >
-              1. Sub-Recipes ({subRecipes.length})
+              Sub-Recipe Builder ({subRecipes.length})
             </button>
             <button
               type="button"
               onClick={() => {
-                setActiveTab('sku_additions');
+                setActiveTab('attach');
                 setStatusMsg(null);
                 setError(null);
               }}
               className={`px-3.5 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
-                activeTab === 'sku_additions'
+                activeTab === 'attach'
                   ? 'bg-amber-500 text-stone-950'
                   : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
               }`}
             >
-              2. SKU Additions ({skus.length} SKUs)
+              Attach to SKUs ({skus.length})
             </button>
           </div>
         </header>
@@ -878,13 +732,13 @@ export default function SubRecipesPage() {
 
         {loading ? (
           <div className="p-8 rounded-xl bg-stone-900 border border-stone-800 text-sm text-stone-400">
-            Loading sub-recipes, SKUs, and ingredient costs...
+            Loading sub-recipes, ingredients, and SKUs...
           </div>
-        ) : activeTab === 'sub_recipes' ? (
+        ) : activeTab === 'builder' ? (
           /* TAB 1: SUB-RECIPE BUILDER */
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Left Sidebar: Saved Sub-Recipes */}
-            <aside className="lg:col-span-4 bg-stone-900 border border-stone-800 rounded-xl p-4 space-y-3">
+            {/* Saved Sub-Recipes List */}
+            <aside className="lg:col-span-4 bg-stone-900 border border-stone-800 rounded-xl p-4 space-y-3 h-fit">
               <div className="flex items-center justify-between">
                 <h2 className="text-base font-semibold text-stone-100">
                   Saved Sub-Recipes
@@ -900,15 +754,11 @@ export default function SubRecipesPage() {
 
               {subRecipes.length === 0 ? (
                 <p className="text-xs text-stone-400 py-2">
-                  No sub-recipes yet. Build something like Frangipane, Pastry Cream, or Cinnamon Sugar on the right.
+                  No sub-recipes yet. Create almond frangipane, cinnamon schmear, pastry cream, or soaked fruit.
                 </p>
               ) : (
                 <div className="space-y-2">
                   {subRecipes.map((sub) => {
-                    const perG = calculateSubRecipeCostPerGram(
-                      sub,
-                      costsByIngredientId
-                    );
                     const isSelected = editingSubId === sub.id;
                     return (
                       <button
@@ -921,24 +771,15 @@ export default function SubRecipesPage() {
                             : 'bg-stone-950 border-stone-800 hover:border-stone-700'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-sm text-stone-100">
-                            {sub.nameEn}
-                          </span>
-                          <span className="text-[11px] text-stone-400">
-                            {sub.prepOffsetDays > 0
-                              ? `Day -${sub.prepOffsetDays}`
-                              : 'Bake Day'}
-                          </span>
+                        <div className="font-medium text-sm text-stone-100">
+                          {sub.nameEn}
                         </div>
-                        <div className="flex items-center justify-between text-xs text-stone-400 mt-1">
-                          <span>
-                            Yield: {formatWeight(sub.yieldWeightG)} (
-                            {sub.lines.length} ing.)
-                          </span>
-                          <span className="font-mono text-amber-300">
-                            {formatMoney(perG * 1000)}/kg
-                          </span>
+                        <div className="text-xs text-stone-400 mt-0.5">
+                          Yield {sub.yieldWeightG}g ·{' '}
+                          {sub.prepOffsetDays > 0
+                            ? `Prep Day -${sub.prepOffsetDays}`
+                            : 'Bake Day'}{' '}
+                          · {sub.lines.length} ingredients
                         </div>
                       </button>
                     );
@@ -947,11 +788,11 @@ export default function SubRecipesPage() {
               )}
             </aside>
 
-            {/* Right Editor: Sub-Recipe Form */}
+            {/* Editor */}
             <section className="lg:col-span-8 bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 pb-3">
                 <h2 className="text-lg font-semibold text-stone-100">
-                  {editingSubId ? 'Edit Sub-Recipe' : 'Create New Sub-Recipe'}
+                  {editingSubId ? 'Edit Sub-Recipe' : 'Create Sub-Recipe'}
                 </h2>
                 <div className="flex items-center gap-2">
                   {editingSubId && (
@@ -983,8 +824,8 @@ export default function SubRecipesPage() {
                   <input
                     type="text"
                     placeholder="e.g., Almond Frangipane"
-                    value={subNameEn}
-                    onChange={(e) => setSubNameEn(e.target.value)}
+                    value={nameEn}
+                    onChange={(e) => setNameEn(e.target.value)}
                     className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
                   />
                 </div>
@@ -994,634 +835,374 @@ export default function SubRecipesPage() {
                   </label>
                   <input
                     type="text"
-                    placeholder="e.g., Crema de almendra"
-                    value={subNameEs}
-                    onChange={(e) => setSubNameEs(e.target.value)}
+                    placeholder="e.g., Crema de almendras"
+                    value={nameEs}
+                    onChange={(e) => setNameEs(e.target.value)}
                     className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
                   />
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs text-stone-400 mb-1">
                     Prep Lead Time (Days Before Bake)
                   </label>
                   <DecimalInput
                     integerOnly
-                    min={0}
-                    placeholder="1"
-                    value={subPrepOffsetDays}
-                    onChange={setSubPrepOffsetDays}
+                    suffix="days"
+                    value={prepOffsetDays}
+                    onChange={setPrepOffsetDays}
                   />
                 </div>
                 <div>
                   <label className="block text-xs text-stone-400 mb-1">
-                    Finished Yield Weight (g)
+                    Final Yield Weight (0 = Auto-sum {computedLineSumG}g)
                   </label>
-                  {autoSyncYield ? (
-                    <div className="w-full rounded-md bg-stone-950/60 border border-stone-800 px-3 py-1.5 text-sm font-mono text-amber-300">
-                      {roundTo(totalDraftInputWeightG, 1)} g (auto)
-                    </div>
-                  ) : (
-                    <DecimalInput
-                      min={1}
-                      suffix="g"
-                      value={subYieldWeightG}
-                      onChange={setSubYieldWeightG}
-                    />
-                  )}
-                </div>
-                <label className="flex items-center gap-2 text-xs text-stone-300 pb-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={autoSyncYield}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      setAutoSyncYield(checked);
-                      if (!checked && subYieldWeightG === 0) {
-                        setSubYieldWeightG(totalDraftInputWeightG);
-                      }
-                    }}
-                    className="accent-amber-500"
+                  <DecimalInput
+                    suffix="g"
+                    value={yieldOverrideG}
+                    onChange={setYieldOverrideG}
                   />
-                  Yield = sum of ingredients
-                </label>
+                </div>
               </div>
 
               {/* Ingredient Lines */}
-              <div className="space-y-3">
+              <div className="space-y-3 pt-2 border-t border-stone-800">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-semibold text-stone-200">
-                    Ingredients (Batch Weights)
+                    Ingredients (Total: {computedLineSumG}g · Yield:{' '}
+                    {effectiveYieldG}g)
                   </h3>
                   <button
                     type="button"
-                    onClick={() =>
-                      setSubLines((prev) => [
-                        ...prev,
-                        {
-                          localKey: makeKey('srl'),
-                          ingredientId: ingredients[0]?.id ?? '',
-                          weightG: 0,
-                        },
-                      ])
-                    }
-                    className="px-3 py-1 rounded-md bg-stone-800 hover:bg-stone-700 text-xs font-medium text-stone-200 cursor-pointer"
+                    onClick={handleAddLine}
+                    className="px-3 py-1 rounded bg-stone-800 hover:bg-stone-700 text-xs font-medium text-amber-300 cursor-pointer"
                   >
                     + Add Ingredient
                   </button>
                 </div>
 
-                {ingredients.length === 0 ? (
-                  <p className="text-xs text-stone-400">
-                    No ingredients found yet. Add ingredients on the Formula Bench first.
-                  </p>
-                ) : (
-                  <div className="space-y-2">
-                    {subLines.map((line) => {
-                      const perKg =
-                        costsByIngredientId[line.ingredientId]?.costPerKg ?? 0;
-                      const lineCost = (line.weightG / 1000) * perKg;
-                      return (
-                        <div
-                          key={line.localKey}
-                          className="grid grid-cols-12 gap-2 items-center bg-stone-950 border border-stone-800 rounded-lg p-2.5"
+                <div className="space-y-2">
+                  {lines.map((line) => (
+                    <div
+                      key={line.tempId}
+                      className="grid grid-cols-12 gap-2 items-center"
+                    >
+                      <div className="col-span-7">
+                        <select
+                          value={line.ingredientId}
+                          onChange={(e) =>
+                            setLines((prev) =>
+                              prev.map((l) =>
+                                l.tempId === line.tempId
+                                  ? { ...l, ingredientId: e.target.value }
+                                  : l
+                              )
+                            )
+                          }
+                          className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
                         >
-                          <div className="col-span-6">
-                            <select
-                              value={line.ingredientId}
-                              onChange={(e) =>
-                                setSubLines((prev) =>
-                                  prev.map((row) =>
-                                    row.localKey === line.localKey
-                                      ? { ...row, ingredientId: e.target.value }
-                                      : row
-                                  )
-                                )
-                              }
-                              className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                            >
-                              <option value="">Select ingredient...</option>
-                              {ingredients.map((ing) => (
-                                <option key={ing.id} value={ing.id}>
-                                  {ing.nameEn}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                          <div className="col-span-3">
-                            <DecimalInput
-                              suffix="g"
-                              value={line.weightG}
-                              onChange={(val) =>
-                                setSubLines((prev) =>
-                                  prev.map((row) =>
-                                    row.localKey === line.localKey
-                                      ? { ...row, weightG: val }
-                                      : row
-                                  )
-                                )
-                              }
-                            />
-                          </div>
-                          <div className="col-span-2 text-right font-mono text-xs text-stone-400">
-                            {formatMoney(lineCost, 2)}
-                          </div>
-                          <div className="col-span-1 text-right">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setSubLines((prev) =>
-                                  prev.filter(
-                                    (row) => row.localKey !== line.localKey
-                                  )
-                                )
-                              }
-                              className="text-xs text-stone-500 hover:text-red-400 cursor-pointer px-1"
-                              title="Remove line"
-                            >
-                              ✕
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Cost & Yield Summary Strip */}
-              <div className="grid grid-cols-3 gap-3 bg-stone-950 border border-stone-800 rounded-lg p-3.5 text-xs">
-                <div>
-                  <div className="text-stone-400">Batch Yield</div>
-                  <div className="text-base font-bold text-stone-100 mt-0.5">
-                    {formatWeight(effectiveDraftYieldG)}
-                  </div>
+                          {ingredients.map((ing) => (
+                            <option key={ing.id} value={ing.id}>
+                              {ing.nameEn}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="col-span-3">
+                        <DecimalInput
+                          suffix="g"
+                          value={line.weightG}
+                          onChange={(val) =>
+                            setLines((prev) =>
+                              prev.map((l) =>
+                                l.tempId === line.tempId
+                                  ? { ...l, weightG: val }
+                                  : l
+                              )
+                            )
+                          }
+                        />
+                      </div>
+                      <div className="col-span-2 text-right">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setLines((prev) =>
+                              prev.filter((l) => l.tempId !== line.tempId)
+                            )
+                          }
+                          className="px-2.5 py-1.5 rounded bg-stone-950 hover:bg-red-950 border border-stone-800 text-xs text-stone-400 hover:text-red-300 cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
-                <div>
-                  <div className="text-stone-400">Est. Batch Cost</div>
-                  <div className="text-base font-bold text-stone-100 mt-0.5">
-                    {formatMoney(draftSubCostStats.batchCost)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-stone-400">Cost per kg</div>
-                  <div className="text-base font-bold text-amber-400 mt-0.5">
-                    {formatMoney(draftSubCostStats.perKg)}/kg
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs text-stone-400 mb-1">
-                  Prep Notes / Method (Optional)
-                </label>
-                <textarea
-                  rows={2}
-                  placeholder="e.g., Paddle butter and sugar on speed 1, add eggs slowly, refrigerate overnight."
-                  value={subNotes}
-                  onChange={(e) => setSubNotes(e.target.value)}
-                  className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-xs text-stone-100"
-                />
               </div>
             </section>
           </div>
         ) : (
-          /* TAB 2: SKU ADDITIONS & BRANCHING */
-          <div className="space-y-6">
-            {/* SKU Selector + Create New SKU Drawer */}
-            <section className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
-              <div className="flex flex-wrap items-end justify-between gap-4">
-                <div className="flex-1 min-w-[240px]">
-                  <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
-                    Select SKU to Configure Additions
-                  </label>
-                  {skus.length === 0 ? (
-                    <p className="text-sm text-stone-400">
-                      No SKUs created yet. Click &ldquo;+ New SKU from Mother Dough&rdquo; to create your first one.
-                    </p>
-                  ) : (
-                    <select
-                      value={selectedSkuId}
-                      onChange={(e) => handleSelectSku(e.target.value)}
-                      className="w-full rounded-lg bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100"
-                    >
-                      {skus.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.nameEn} ({s.unitRawWeightG}g raw ·{' '}
-                          {(additionsBySkuId[s.id] ?? []).length} additions)
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => setShowNewSkuForm((prev) => !prev)}
-                  className="px-4 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-sm font-medium text-stone-200 cursor-pointer"
-                >
-                  {showNewSkuForm
-                    ? 'Cancel New SKU'
-                    : '+ New SKU from Mother Dough'}
-                </button>
+          /* TAB 2: ATTACH TO SKUS (WITH SEARCH FILTER) */
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* SKU Selector + Search */}
+            <section className="lg:col-span-5 bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4 h-fit">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-semibold text-stone-100">
+                  1. Select Target SKU
+                </h2>
+                <span className="text-xs text-stone-400">
+                  {filteredSkus.length} of {skus.length} SKUs
+                </span>
               </div>
 
-              {showNewSkuForm && (
-                <div className="pt-4 border-t border-stone-800 space-y-3">
-                  <h3 className="text-sm font-semibold text-amber-400">
-                    Branch a New SKU from a Saved Mother Dough
-                  </h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-                    <div>
-                      <label className="block text-xs text-stone-400 mb-1">
-                        Mother Dough
-                      </label>
-                      <select
-                        value={newSkuMotherDoughId}
-                        onChange={(e) =>
-                          setNewSkuMotherDoughId(e.target.value)
-                        }
-                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+              {/* Search Input for Large Wholesale Catalogs */}
+              <div className="relative">
+                <input
+                  type="text"
+                  placeholder="Search SKUs (e.g., Almond, Country, Brioche)..."
+                  value={skuSearch}
+                  onChange={(e) => setSkuSearch(e.target.value)}
+                  className="w-full rounded-lg bg-stone-950 border border-stone-700 pl-3 pr-14 py-2 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                />
+                {skuSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setSkuSearch('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 px-2 py-0.5 rounded bg-stone-800 hover:bg-stone-700 text-[11px] text-stone-300 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              {filteredSkus.length === 0 ? (
+                <p className="text-xs text-stone-400 py-2">
+                  No SKUs match &ldquo;{skuSearch}&rdquo;.
+                </p>
+              ) : (
+                <select
+                  value={selectedSkuId}
+                  onChange={(e) => setSelectedSkuId(e.target.value)}
+                  size={Math.min(10, Math.max(4, filteredSkus.length))}
+                  className="w-full rounded-lg bg-stone-950 border border-stone-700 p-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                >
+                  {filteredSkus.map((s) => {
+                    const count = additions.filter(
+                      (a) => a.skuId === s.id
+                    ).length;
+                    return (
+                      <option
+                        key={s.id}
+                        value={s.id}
+                        className="py-1.5 px-2 rounded"
                       >
-                        {motherDoughs.map((md) => (
-                          <option key={md.id} value={md.id}>
-                            {md.nameEn}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs text-stone-400 mb-1">
-                        SKU Name (EN)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="e.g., Almond Croissant"
-                        value={newSkuNameEn}
-                        onChange={(e) => setNewSkuNameEn(e.target.value)}
-                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-stone-400 mb-1">
-                        Spanish Name (Opt.)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="e.g., Croissant de almendra"
-                        value={newSkuNameEs}
-                        onChange={(e) => setNewSkuNameEs(e.target.value)}
-                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-stone-400 mb-1">
-                        Unit Raw Wt (g)
-                      </label>
-                      <DecimalInput
-                        min={1}
-                        suffix="g"
-                        value={newSkuRawWeightG}
-                        onChange={setNewSkuRawWeightG}
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-stone-400 mb-1">
-                        Bake Loss (%)
-                      </label>
-                      <DecimalInput
-                        suffix="%"
-                        value={newSkuBakeLossPct}
-                        onChange={setNewSkuBakeLossPct}
-                      />
-                    </div>
-                  </div>
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      onClick={handleCreateSku}
-                      disabled={saving}
-                      className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-semibold text-stone-950 cursor-pointer"
-                    >
-                      {saving ? 'Creating...' : 'Create SKU'}
-                    </button>
-                  </div>
-                </div>
+                        {s.nameEn} ({s.unitRawWeightG}g)
+                        {count > 0 ? ` · ${count} attached` : ''}
+                      </option>
+                    );
+                  })}
+                </select>
               )}
             </section>
 
-            {/* Additions List for Selected SKU */}
-            {selectedSku && (
-              <section className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 pb-3">
+            {/* Attachment Form + Active Additions */}
+            <section className="lg:col-span-7 space-y-5">
+              <div className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
+                <h2 className="text-base font-semibold text-amber-400">
+                  2. Attach Filling, Fold-In, or Topping
+                </h2>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <h2 className="text-lg font-semibold text-stone-100">
-                      Additions for {selectedSku.nameEn}
-                    </h2>
-                    <p className="text-xs text-stone-400">
-                      Attach fold-ins (like roasted garlic or walnuts), fillings (like frangipane), or toppings (like sesame seeds).
-                    </p>
+                    <label className="block text-xs text-stone-400 mb-1">
+                      Source Type
+                    </label>
+                    <select
+                      value={attachSourceType}
+                      onChange={(e) =>
+                        setAttachSourceType(
+                          e.target.value === 'ingredient'
+                            ? 'ingredient'
+                            : 'sub_recipe'
+                        )
+                      }
+                      className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                    >
+                      <option value="sub_recipe">Sub-Recipe</option>
+                      <option value="ingredient">Direct Ingredient</option>
+                    </select>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleAddAdditionRow}
-                      className="px-3 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 text-xs font-medium text-stone-200 cursor-pointer"
-                    >
-                      + Add Line
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleSaveAdditions}
-                      disabled={saving}
-                      className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
-                    >
-                      {saving ? 'Saving...' : 'Save Additions'}
-                    </button>
+
+                  <div>
+                    <label className="block text-xs text-stone-400 mb-1">
+                      {attachSourceType === 'sub_recipe'
+                        ? 'Sub-Recipe'
+                        : 'Ingredient'}
+                    </label>
+                    {attachSourceType === 'sub_recipe' ? (
+                      <select
+                        value={attachSubRecipeId}
+                        onChange={(e) => setAttachSubRecipeId(e.target.value)}
+                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                      >
+                        {subRecipes.length === 0 ? (
+                          <option value="">Create a sub-recipe first</option>
+                        ) : (
+                          subRecipes.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.nameEn}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    ) : (
+                      <select
+                        value={attachIngredientId}
+                        onChange={(e) => setAttachIngredientId(e.target.value)}
+                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                      >
+                        {ingredients.map((ing) => (
+                          <option key={ing.id} value={ing.id}>
+                            {ing.nameEn}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                 </div>
 
-                {currentAdditions.length === 0 ? (
-                  <p className="text-sm text-stone-400 py-4">
-                    No additions attached to {selectedSku.nameEn} yet. Click &ldquo;+ Add Line&rdquo; to attach an ingredient or sub-recipe.
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block text-xs text-stone-400 mb-1">
+                      Stage
+                    </label>
+                    <select
+                      value={attachStage}
+                      onChange={(e) =>
+                        setAttachStage(normalizeAdditionStage(e.target.value))
+                      }
+                      className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                    >
+                      <option value="fold_in">Fold-In</option>
+                      <option value="filling">Filling</option>
+                      <option value="topping">Topping</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-stone-400 mb-1">
+                      Scaling Basis
+                    </label>
+                    <select
+                      value={attachCalcMode}
+                      onChange={(e) =>
+                        setAttachCalcMode(normalizeCalcMode(e.target.value))
+                      }
+                      className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                    >
+                      <option value="fixed_g_per_unit">g / unit</option>
+                      <option value="pct_of_base_dough">% of dough</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-stone-400 mb-1">
+                      Amount
+                    </label>
+                    <DecimalInput
+                      suffix={attachCalcMode === 'pct_of_base_dough' ? '%' : 'g'}
+                      value={attachAmount}
+                      onChange={setAttachAmount}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-stone-400 mb-1">
+                      Prep Offset
+                    </label>
+                    <DecimalInput
+                      integerOnly
+                      suffix="d"
+                      value={attachPrepOffset}
+                      onChange={setAttachPrepOffset}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleAttachAddition}
+                    disabled={saving || !selectedSkuId}
+                    className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
+                  >
+                    {saving ? 'Attaching...' : '+ Attach to SKU'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Currently Attached List */}
+              <div className="bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-3">
+                <h3 className="text-base font-semibold text-stone-100">
+                  Attached to{' '}
+                  <span className="text-amber-300">
+                    {skus.find((s) => s.id === selectedSkuId)?.nameEn ?? 'SKU'}
+                  </span>{' '}
+                  ({selectedSkuAdditions.length})
+                </h3>
+
+                {selectedSkuAdditions.length === 0 ? (
+                  <p className="text-xs text-stone-400">
+                    No fillings, fold-ins, or toppings attached to this SKU yet.
                   </p>
                 ) : (
-                  <div className="space-y-3">
-                    {currentAdditions.map((add) => {
-                      const estWeightG =
+                  <div className="divide-y divide-stone-800 border border-stone-800 rounded-lg bg-stone-950">
+                    {selectedSkuAdditions.map((add) => {
+                      const label = add.subRecipeId
+                        ? subRecipesById[add.subRecipeId]?.nameEn ??
+                          'Sub-Recipe'
+                        : add.ingredientId
+                        ? ingredientsById[add.ingredientId]?.nameEn ??
+                          'Ingredient'
+                        : 'Addition';
+                      const qtyText =
                         add.calcMode === 'pct_of_base_dough'
-                          ? selectedSku.unitRawWeightG * (add.amount / 100)
-                          : add.amount;
-
-                      let estUnitCost = 0;
-                      if (add.sourceType === 'ingredient' && add.ingredientId) {
-                        const perG =
-                          (costsByIngredientId[add.ingredientId]?.costPerKg ??
-                            0) / 1000;
-                        estUnitCost = estWeightG * perG;
-                      } else if (
-                        add.sourceType === 'sub_recipe' &&
-                        add.subRecipeId &&
-                        subRecipesById[add.subRecipeId]
-                      ) {
-                        const perG = calculateSubRecipeCostPerGram(
-                          subRecipesById[add.subRecipeId],
-                          costsByIngredientId
-                        );
-                        estUnitCost = estWeightG * perG;
-                      }
+                          ? `${add.amount}% of base dough`
+                          : `${add.amount}g per unit`;
 
                       return (
                         <div
-                          key={add.localKey}
-                          className="bg-stone-950 border border-stone-800 rounded-lg p-3.5 space-y-3"
+                          key={add.id}
+                          className="p-3 flex items-center justify-between gap-3"
                         >
-                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
-                            {/* Source Type */}
-                            <div className="lg:col-span-2">
-                              <label className="block text-xs text-stone-400 mb-1">
-                                Source
-                              </label>
-                              <select
-                                value={add.sourceType}
-                                onChange={(e) => {
-                                  const nextType = e.target
-                                    .value as AdditionSourceType;
-                                  setCurrentAdditions((prev) =>
-                                    prev.map((row) =>
-                                      row.localKey === add.localKey
-                                        ? {
-                                            ...row,
-                                            sourceType: nextType,
-                                            ingredientId:
-                                              nextType === 'ingredient'
-                                                ? row.ingredientId ||
-                                                  ingredients[0]?.id ||
-                                                  ''
-                                                : '',
-                                            subRecipeId:
-                                              nextType === 'sub_recipe'
-                                                ? row.subRecipeId ||
-                                                  subRecipes[0]?.id ||
-                                                  ''
-                                                : '',
-                                          }
-                                        : row
-                                    )
-                                  );
-                                }}
-                                className="w-full rounded-md bg-stone-900 border border-stone-700 px-2 py-1.5 text-xs text-stone-100"
-                              >
-                                <option value="sub_recipe">Sub-Recipe</option>
-                                <option value="ingredient">
-                                  Raw Ingredient
-                                </option>
-                              </select>
+                          <div>
+                            <div className="text-sm font-medium text-stone-100">
+                              {label}
                             </div>
-
-                            {/* Picker */}
-                            <div className="lg:col-span-3">
-                              <label className="block text-xs text-stone-400 mb-1">
-                                {add.sourceType === 'sub_recipe'
-                                  ? 'Sub-Recipe'
-                                  : 'Ingredient'}
-                              </label>
-                              {add.sourceType === 'sub_recipe' ? (
-                                <select
-                                  value={add.subRecipeId}
-                                  onChange={(e) => {
-                                    const subId = e.target.value;
-                                    const sub = subRecipesById[subId];
-                                    setCurrentAdditions((prev) =>
-                                      prev.map((row) =>
-                                        row.localKey === add.localKey
-                                          ? {
-                                              ...row,
-                                              subRecipeId: subId,
-                                              prepOffsetDays: Math.abs(
-                                                sub?.prepOffsetDays ??
-                                                  row.prepOffsetDays
-                                              ),
-                                            }
-                                          : row
-                                      )
-                                    );
-                                  }}
-                                  className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                                >
-                                  <option value="">Select sub-recipe...</option>
-                                  {subRecipes.map((s) => (
-                                    <option key={s.id} value={s.id}>
-                                      {s.nameEn}
-                                    </option>
-                                  ))}
-                                </select>
-                              ) : (
-                                <select
-                                  value={add.ingredientId}
-                                  onChange={(e) =>
-                                    setCurrentAdditions((prev) =>
-                                      prev.map((row) =>
-                                        row.localKey === add.localKey
-                                          ? {
-                                              ...row,
-                                              ingredientId: e.target.value,
-                                            }
-                                          : row
-                                      )
-                                    )
-                                  }
-                                  className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                                >
-                                  <option value="">Select ingredient...</option>
-                                  {ingredients.map((ing) => (
-                                    <option key={ing.id} value={ing.id}>
-                                      {ing.nameEn}
-                                    </option>
-                                  ))}
-                                </select>
-                              )}
-                            </div>
-
-                            {/* Stage */}
-                            <div className="lg:col-span-2">
-                              <label className="block text-xs text-stone-400 mb-1">
-                                Stage
-                              </label>
-                              <select
-                                value={add.stage}
-                                onChange={(e) =>
-                                  setCurrentAdditions((prev) =>
-                                    prev.map((row) =>
-                                      row.localKey === add.localKey
-                                        ? {
-                                            ...row,
-                                            stage: normalizeAdditionStage(
-                                              e.target.value
-                                            ),
-                                          }
-                                        : row
-                                    )
-                                  )
-                                }
-                                className="w-full rounded-md bg-stone-900 border border-stone-700 px-2 py-1.5 text-xs text-stone-100"
-                              >
-                                <option value="fold_in">Fold-In</option>
-                                <option value="filling">Filling</option>
-                                <option value="topping">Topping</option>
-                              </select>
-                            </div>
-
-                            {/* Calc Mode */}
-                            <div className="lg:col-span-2">
-                              <label className="block text-xs text-stone-400 mb-1">
-                                Calc Mode
-                              </label>
-                              <select
-                                value={add.calcMode}
-                                onChange={(e) =>
-                                  setCurrentAdditions((prev) =>
-                                    prev.map((row) =>
-                                      row.localKey === add.localKey
-                                        ? {
-                                            ...row,
-                                            calcMode: normalizeCalcMode(
-                                              e.target.value
-                                            ),
-                                          }
-                                        : row
-                                    )
-                                  )
-                                }
-                                className="w-full rounded-md bg-stone-900 border border-stone-700 px-2 py-1.5 text-xs text-stone-100"
-                              >
-                                <option value="fixed_g_per_unit">
-                                  Fixed g / unit
-                                </option>
-                                <option value="pct_of_base_dough">
-                                  % of base dough
-                                </option>
-                              </select>
-                            </div>
-
-                            {/* Amount */}
-                            <div className="lg:col-span-1">
-                              <label className="block text-xs text-stone-400 mb-1">
-                                {add.calcMode === 'pct_of_base_dough'
-                                  ? '%'
-                                  : 'g'}
-                              </label>
-                              <DecimalInput
-                                value={add.amount}
-                                onChange={(val) =>
-                                  setCurrentAdditions((prev) =>
-                                    prev.map((row) =>
-                                      row.localKey === add.localKey
-                                        ? { ...row, amount: val }
-                                        : row
-                                    )
-                                  )
-                                }
-                              />
-                            </div>
-
-                            {/* Prep Offset */}
-                            <div className="lg:col-span-1">
-                              <label className="block text-xs text-stone-400 mb-1">
-                                Day -
-                              </label>
-                              <DecimalInput
-                                integerOnly
-                                value={add.prepOffsetDays}
-                                onChange={(val) =>
-                                  setCurrentAdditions((prev) =>
-                                    prev.map((row) =>
-                                      row.localKey === add.localKey
-                                        ? { ...row, prepOffsetDays: val }
-                                        : row
-                                    )
-                                  )
-                                }
-                              />
-                            </div>
-
-                            {/* Remove */}
-                            <div className="lg:col-span-1 text-right pb-1.5">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setCurrentAdditions((prev) =>
-                                    prev.filter(
-                                      (row) => row.localKey !== add.localKey
-                                    )
-                                  )
-                                }
-                                className="text-xs text-stone-500 hover:text-red-400 cursor-pointer px-1.5"
-                                title="Remove addition"
-                              >
-                                ✕
-                              </button>
+                            <div className="text-xs text-stone-400">
+                              {formatStageLabel(add.stage)} · {qtyText}
+                              {add.prepOffsetDays > 0
+                                ? ` · Day -${add.prepOffsetDays}`
+                                : ''}
                             </div>
                           </div>
-
-                          <div className="flex items-center justify-between text-xs text-stone-400 pt-1 border-t border-stone-800/70">
-                            <span>
-                              Per unit: ~{roundTo(estWeightG, 1)} g
-                            </span>
-                            <span className="font-mono text-amber-300">
-                              Est. addition cost: {formatMoney(estUnitCost, 3)}
-                              /unit
-                            </span>
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveAddition(add.id)}
+                            className="px-2.5 py-1 rounded bg-stone-900 hover:bg-red-950 border border-stone-800 text-xs text-stone-400 hover:text-red-300 cursor-pointer"
+                          >
+                            Remove
+                          </button>
                         </div>
                       );
                     })}
                   </div>
                 )}
-              </section>
-            )}
+              </div>
+            </section>
           </div>
         )}
       </div>
