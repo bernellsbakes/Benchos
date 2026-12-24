@@ -632,7 +632,7 @@ export default function SubRecipesPage() {
           .update({
             name_en: cleanName,
             name_es: nameEs.trim() || null,
-            prep_offset_days: Math.max(0, Math.round(prepOffsetDays)),
+            prep_offset_days: -Math.abs(Math.round(prepOffsetDays)),
             yield_weight_g: finalYieldG,
             updated_at: new Date().toISOString(),
           })
@@ -655,7 +655,7 @@ export default function SubRecipesPage() {
             bakery_id: bakeryId,
             name_en: cleanName,
             name_es: nameEs.trim() || null,
-            prep_offset_days: Math.max(0, Math.round(prepOffsetDays)),
+            prep_offset_days: -Math.abs(Math.round(prepOffsetDays)),
             yield_weight_g: finalYieldG,
           })
           .select('id')
@@ -787,7 +787,7 @@ export default function SubRecipesPage() {
           stage: attachStage,
           calc_mode: attachCalcMode,
           amount: attachAmount,
-          prep_offset_days: Math.max(0, Math.round(attachPrepOffset)),
+          prep_offset_days: -Math.abs(Math.round(attachPrepOffset)),
           sort_order: selectedSkuAdditions.length,
         })
         .select(
