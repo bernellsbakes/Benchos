@@ -30,6 +30,9 @@ import {
 } from '@/lib/math/bakers-math';
 import { calculateDdt } from '@/lib/math/ddt';
 import { createClient } from '@/lib/supabase/client';
+import RecipeImportModal, {
+  ImportedRecipePayload,
+} from '@/components/RecipeImportModal';
 
 type SavedFormulaSummary = {
   id: string;
@@ -207,8 +210,9 @@ export default function BenchOSHomePage() {
   const [mixerFriction, setMixerFriction] = useState<number>(20);
   const [tapWaterTemp, setTapWaterTemp] = useState<number>(66);
 
-  // Bench Mode & tap-to-check state
+  // Bench Mode, Import Modal & tap-to-check state
   const [benchMode, setBenchMode] = useState<boolean>(false);
+  const [showImportModal, setShowImportModal] = useState<boolean>(false);
   const [checkedIds, setCheckedIds] = useState<Record<string, boolean>>({});
 
   // Load a specific formula's lines from Supabase
@@ -367,6 +371,48 @@ export default function BenchOSHomePage() {
     setCheckedIds({});
     setSaveNotice(null);
     setSaveError(null);
+  };
+
+  const handleImportFormula = (payload: ImportedRecipePayload) => {
+    const nextIngMap: Record<string, IngredientRecord> = { ...ingredientsMap };
+    const nextLines: MotherDoughLineRecord[] = [];
+    const nextGrams: Record<string, number> = {};
+
+    payload.ingredients.forEach((ing, idx) => {
+      const id = `imported_${Date.now()}_${idx}`;
+      const isFlour = ing.role === 'flour';
+      const isWater = ing.role === 'water';
+      const isLevain = ing.role === 'levain';
+
+      nextIngMap[id] = {
+        id,
+        nameEn: ing.name,
+        storageZone: isFlour ? 'dry_flours' : 'inclusions_pantry',
+        isFlour,
+        isWater,
+        isLevain,
+        hydrationPct: isWater || isLevain ? 100 : 0,
+        allergens: isFlour || isLevain ? ['Wheat'] : [],
+      };
+
+      nextLines.push({
+        ingredientId: id,
+        bakersPct: 0,
+        stage: isLevain ? 'levain' : 'base_mix',
+        prepOffsetDays: isLevain ? -1 : 0,
+      });
+
+      nextGrams[id] = ing.weightG;
+    });
+
+    setActiveFormulaId(null);
+    setFormulaName(payload.name);
+    setIngredientsMap(nextIngMap);
+    setGramWeightsById(nextGrams);
+    setInputMode('grams');
+    setLines(recalcPctsFromGrams(nextGrams, nextLines, nextIngMap));
+    setCheckedIds({});
+    setSaveNotice(`Imported "${payload.name}" — review weights and click Save Formula.`);
   };
 
   const handleAddCustomIngredient = (e: React.FormEvent) => {
@@ -1011,7 +1057,7 @@ export default function BenchOSHomePage() {
             </div>
           </div>
 
-          {/* Formula Table (Tap-to-Check + Custom Ingredients + Reorder + Grams Mode) */}
+          {/* Formula Table (Tap-to-Check + Custom Ingredients + Reorder + Grams Mode + Import) */}
           <div className={`rounded-2xl border p-5 shadow-sm ${cardCls}`}>
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -1058,6 +1104,15 @@ export default function BenchOSHomePage() {
                     Normalize Flours ({flourSum.toFixed(1)}% → 100%)
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowImportModal(true)}
+                  className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-semibold text-amber-400 hover:bg-amber-500/25 transition"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Import Photo / Link
+                </button>
 
                 <button
                   type="button"
@@ -1381,6 +1436,13 @@ export default function BenchOSHomePage() {
           </div>
         </section>
       </main>
+
+      <RecipeImportModal
+        isOpen={showImportModal}
+        onClose={() => setShowImportModal(false)}
+        mode="formula"
+        onConfirmImport={handleImportFormula}
+      />
     </div>
   );
 }

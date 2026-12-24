@@ -7,6 +7,9 @@ import {
   AdditionStage,
   roundTo,
 } from '@/lib/math/types';
+import RecipeImportModal, {
+  ImportedRecipePayload,
+} from '@/components/RecipeImportModal';
 
 type ActiveTab = 'builder' | 'attach';
 
@@ -180,6 +183,7 @@ export default function SubRecipesPage() {
   // UI state
   const [loading, setLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
+  const [showImportModal, setShowImportModal] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -438,6 +442,74 @@ export default function SubRecipesPage() {
     ]);
   };
 
+  const handleImportSubRecipe = async (payload: ImportedRecipePayload) => {
+    if (!bakeryId) return;
+    setSaving(true);
+    setError(null);
+    setStatusMsg(null);
+
+    try {
+      const currentIngs = [...ingredients];
+      const newLines: SubRecipeLineDraft[] = [];
+
+      for (const item of payload.ingredients) {
+        let match = currentIngs.find(
+          (i) => i.nameEn.toLowerCase() === item.name.toLowerCase()
+        );
+
+        if (!match) {
+          const { data: inserted, error: insErr } = await supabase
+            .from('ingredients')
+            .insert({
+              bakery_id: bakeryId,
+              name_en: item.name,
+              storage_zone: 'inclusions_pantry',
+              is_flour: false,
+              hydration_pct: 0,
+              allergens: [],
+            })
+            .select('id, name_en, name_es')
+            .single();
+
+          if (insErr || !inserted) {
+            throw new Error(insErr?.message || `Failed to create ${item.name}`);
+          }
+
+          match = {
+            id: inserted.id,
+            nameEn: inserted.name_en,
+            nameEs: inserted.name_es ?? null,
+          };
+          currentIngs.push(match);
+        }
+
+        newLines.push({
+          tempId: makeTempId(),
+          ingredientId: match.id,
+          weightG: item.weightG,
+        });
+      }
+
+      setIngredients(
+        currentIngs.sort((a, b) => a.nameEn.localeCompare(b.nameEn))
+      );
+      setEditingSubId(null);
+      setNameEn(payload.name);
+      setNameEs('');
+      setYieldOverrideG(0);
+      setLines(newLines);
+      setStatusMsg(
+        `Imported "${payload.name}" (${newLines.length} ingredients). Review and click Save Sub-Recipe.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to import sub-recipe.'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleCreateCustomIngredient = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!bakeryId) return;
@@ -453,7 +525,6 @@ export default function SubRecipesPage() {
     setStatusMsg(null);
 
     try {
-      // Check if an ingredient with the same name already exists (case-insensitive)
       const existing = ingredients.find(
         (i) => i.nameEn.toLowerCase() === cleanName.toLowerCase()
       );
@@ -892,7 +963,14 @@ export default function SubRecipesPage() {
                 <h2 className="text-lg font-semibold text-stone-100">
                   {editingSubId ? 'Edit Sub-Recipe' : 'Create Sub-Recipe'}
                 </h2>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowImportModal(true)}
+                    className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs font-semibold text-amber-300 cursor-pointer"
+                  >
+                    Import Photo / Link
+                  </button>
                   {editingSubId && (
                     <button
                       type="button"
@@ -1374,6 +1452,13 @@ export default function SubRecipesPage() {
           </div>
         )}
       </div>
+
+      <RecipeImportModal
+        isOpen={showImportModal}
+        onClose={() => setShowImportModal(false)}
+        mode="sub_recipe"
+        onConfirmImport={handleImportSubRecipe}
+      />
     </main>
   );
 }
