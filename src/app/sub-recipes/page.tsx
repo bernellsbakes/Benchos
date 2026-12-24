@@ -94,9 +94,10 @@ function DecimalInput({
         inputMode={integerOnly ? 'numeric' : 'decimal'}
         placeholder={placeholder}
         value={displayValue}
-        onFocus={() => {
+        onFocus={(e) => {
           setFocused(true);
           setDraft(value === 0 ? '' : String(value));
+          e.currentTarget.select();
         }}
         onBlur={() => {
           setFocused(false);
@@ -154,6 +155,13 @@ export default function SubRecipesPage() {
   const [prepOffsetDays, setPrepOffsetDays] = useState<number>(1);
   const [yieldOverrideG, setYieldOverrideG] = useState<number>(0);
   const [lines, setLines] = useState<SubRecipeLineDraft[]>([]);
+
+  // Inline Custom Ingredient Creator state
+  const [showCustomIngForm, setShowCustomIngForm] = useState<boolean>(false);
+  const [customIngNameEn, setCustomIngNameEn] = useState<string>('');
+  const [customIngNameEs, setCustomIngNameEs] = useState<string>('');
+  const [customIngWeightG, setCustomIngWeightG] = useState<number>(100);
+  const [creatingCustomIng, setCreatingCustomIng] = useState<boolean>(false);
 
   // SKU Attachment state (with search filter for 80+ SKU catalogs)
   const [skuSearch, setSkuSearch] = useState<string>('');
@@ -393,7 +401,6 @@ export default function SubRecipesPage() {
     return skus.filter((s) => s.nameEn.toLowerCase().includes(q));
   }, [skus, skuSearch]);
 
-  // Keep selectedSkuId synced if the search filter narrows out the current selection
   useEffect(() => {
     if (
       filteredSkus.length > 0 &&
@@ -421,11 +428,102 @@ export default function SubRecipesPage() {
     yieldOverrideG > 0 ? yieldOverrideG : computedLineSumG;
 
   const handleAddLine = () => {
-    if (ingredients.length === 0) return;
+    if (ingredients.length === 0) {
+      setShowCustomIngForm(true);
+      return;
+    }
     setLines((prev) => [
       ...prev,
       { tempId: makeTempId(), ingredientId: ingredients[0].id, weightG: 0 },
     ]);
+  };
+
+  const handleCreateCustomIngredient = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bakeryId) return;
+
+    const cleanName = customIngNameEn.trim();
+    if (!cleanName) {
+      setError('Enter a name for the custom ingredient.');
+      return;
+    }
+
+    setCreatingCustomIng(true);
+    setError(null);
+    setStatusMsg(null);
+
+    try {
+      // Check if an ingredient with the same name already exists (case-insensitive)
+      const existing = ingredients.find(
+        (i) => i.nameEn.toLowerCase() === cleanName.toLowerCase()
+      );
+
+      let targetIng: IngredientOption;
+
+      if (existing) {
+        targetIng = existing;
+      } else {
+        const { data: inserted, error: insErr } = await supabase
+          .from('ingredients')
+          .insert({
+            bakery_id: bakeryId,
+            name_en: cleanName,
+            name_es: customIngNameEs.trim() || null,
+            storage_zone: 'inclusions_pantry',
+            is_flour: false,
+            hydration_pct: 0,
+            allergens: [],
+          })
+          .select('id, name_en, name_es')
+          .single();
+
+        if (insErr || !inserted) {
+          throw new Error(
+            insErr?.message || 'Failed to create custom ingredient.'
+          );
+        }
+
+        targetIng = {
+          id: inserted.id,
+          nameEn: inserted.name_en,
+          nameEs: inserted.name_es ?? null,
+        };
+
+        setIngredients((prev) =>
+          [...prev, targetIng].sort((a, b) => a.nameEn.localeCompare(b.nameEn))
+        );
+        if (!attachIngredientId) {
+          setAttachIngredientId(targetIng.id);
+        }
+      }
+
+      setLines((prev) => [
+        ...prev,
+        {
+          tempId: makeTempId(),
+          ingredientId: targetIng.id,
+          weightG: Math.max(0, customIngWeightG),
+        },
+      ]);
+
+      setCustomIngNameEn('');
+      setCustomIngNameEs('');
+      setCustomIngWeightG(100);
+      setShowCustomIngForm(false);
+      setStatusMsg(
+        existing
+          ? `Added existing ingredient "${targetIng.nameEn}" to this sub-recipe.`
+          : `Created "${targetIng.nameEn}" and added it to this sub-recipe.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to create custom ingredient.'
+      );
+    } finally {
+      setCreatingCustomIng(false);
+    }
   };
 
   const handleSaveSubRecipe = async () => {
@@ -869,19 +967,89 @@ export default function SubRecipesPage() {
 
               {/* Ingredient Lines */}
               <div className="space-y-3 pt-2 border-t border-stone-800">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-semibold text-stone-200">
                     Ingredients (Total: {computedLineSumG}g · Yield:{' '}
                     {effectiveYieldG}g)
                   </h3>
-                  <button
-                    type="button"
-                    onClick={handleAddLine}
-                    className="px-3 py-1 rounded bg-stone-800 hover:bg-stone-700 text-xs font-medium text-amber-300 cursor-pointer"
-                  >
-                    + Add Ingredient
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCustomIngForm((prev) => !prev);
+                        setError(null);
+                      }}
+                      className="px-3 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs font-medium text-amber-300 cursor-pointer"
+                    >
+                      {showCustomIngForm ? 'Cancel Custom' : '+ Custom Ingredient'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAddLine}
+                      className="px-3 py-1 rounded bg-stone-800 hover:bg-stone-700 text-xs font-medium text-stone-200 cursor-pointer"
+                    >
+                      + Add Ingredient
+                    </button>
+                  </div>
                 </div>
+
+                {/* Inline Custom Ingredient Creator */}
+                {showCustomIngForm && (
+                  <form
+                    onSubmit={handleCreateCustomIngredient}
+                    className="rounded-lg bg-stone-950 border border-amber-500/40 p-3.5 space-y-3"
+                  >
+                    <div className="text-xs font-semibold text-amber-400">
+                      Create New Bakery Ingredient &amp; Add to Sub-Recipe
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                      <div className="sm:col-span-5">
+                        <label className="block text-[11px] text-stone-400 mb-1">
+                          Ingredient Name (EN)
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          placeholder="e.g., Almond Flour, Brown Sugar"
+                          value={customIngNameEn}
+                          onChange={(e) => setCustomIngNameEn(e.target.value)}
+                          className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                        />
+                      </div>
+                      <div className="sm:col-span-3">
+                        <label className="block text-[11px] text-stone-400 mb-1">
+                          Spanish (Opt.)
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="e.g., Harina de almendra"
+                          value={customIngNameEs}
+                          onChange={(e) => setCustomIngNameEs(e.target.value)}
+                          className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] text-stone-400 mb-1">
+                          Weight
+                        </label>
+                        <DecimalInput
+                          suffix="g"
+                          value={customIngWeightG}
+                          onChange={setCustomIngWeightG}
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <button
+                          type="submit"
+                          disabled={creatingCustomIng}
+                          className="w-full py-1.5 px-3 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-semibold text-stone-950 cursor-pointer"
+                        >
+                          {creatingCustomIng ? 'Adding...' : 'Create & Add'}
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                )}
 
                 <div className="space-y-2">
                   {lines.map((line) => (
