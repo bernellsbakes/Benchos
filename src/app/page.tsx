@@ -2,6 +2,8 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   Circle,
   Droplets,
@@ -36,6 +38,7 @@ type SavedFormulaSummary = {
 };
 
 type NewIngredientRole = 'flour' | 'water' | 'levain' | 'inclusion';
+type FormulaInputMode = 'pct' | 'grams';
 
 const DEFAULT_INGREDIENTS: Record<string, IngredientRecord> = {
   bread_flour: {
@@ -90,6 +93,83 @@ const INITIAL_LINES: MotherDoughLineRecord[] = [
   { ingredientId: 'salt', bakersPct: 2.2, stage: 'base_mix', prepOffsetDays: 0 },
 ];
 
+function roundTo(val: number, decimals = 2): number {
+  const factor = Math.pow(10, decimals);
+  return Math.round(val * factor) / factor;
+}
+
+function DecimalInput({
+  value,
+  onChange,
+  placeholder = '0',
+  min = 0,
+  integerOnly = false,
+  allowNegative = false,
+  className = '',
+  ariaLabel,
+}: {
+  value: number;
+  onChange: (val: number) => void;
+  placeholder?: string;
+  min?: number;
+  integerOnly?: boolean;
+  allowNegative?: boolean;
+  className?: string;
+  ariaLabel?: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState('');
+
+  const displayValue = focused ? draft : value === 0 ? '' : String(value);
+
+  return (
+    <input
+      type="text"
+      inputMode={integerOnly ? 'numeric' : 'decimal'}
+      aria-label={ariaLabel}
+      placeholder={placeholder}
+      value={displayValue}
+      onFocus={(e) => {
+        setFocused(true);
+        setDraft(value === 0 ? '' : String(value));
+        e.currentTarget.select();
+      }}
+      onBlur={() => {
+        setFocused(false);
+        const parsed = integerOnly ? parseInt(draft, 10) : parseFloat(draft);
+        if (Number.isFinite(parsed)) {
+          onChange(allowNegative ? parsed : Math.max(min, parsed));
+        } else {
+          onChange(allowNegative ? 0 : min);
+        }
+      }}
+      onChange={(e) => {
+        const raw = e.target.value;
+        const pattern = allowNegative
+          ? integerOnly
+            ? /^-?\d*$/
+            : /^-?\d*\.?\d*$/
+          : integerOnly
+            ? /^\d*$/
+            : /^\d*\.?\d*$/;
+
+        if (raw === '' || pattern.test(raw)) {
+          setDraft(raw);
+          if (raw === '' || raw === '.' || raw === '-' || raw === '-.') {
+            onChange(allowNegative ? 0 : 0);
+          } else {
+            const parsed = integerOnly ? parseInt(raw, 10) : parseFloat(raw);
+            if (Number.isFinite(parsed)) {
+              onChange(allowNegative ? parsed : Math.max(0, parsed));
+            }
+          }
+        }
+      }}
+      className={className}
+    />
+  );
+}
+
 export default function BenchOSHomePage() {
   const supabase = useMemo(() => createClient(), []);
   const [userEmail, setUserEmail] = useState<string | null>(null);
@@ -108,12 +188,14 @@ export default function BenchOSHomePage() {
   const [showAddIngredient, setShowAddIngredient] = useState<boolean>(false);
   const [newIngName, setNewIngName] = useState<string>('');
   const [newIngRole, setNewIngRole] = useState<NewIngredientRole>('inclusion');
-  const [newIngPct, setNewIngPct] = useState<number>(10);
+  const [newIngAmount, setNewIngAmount] = useState<number>(10);
 
   // Scaling & formula state
   const [unitCount, setUnitCount] = useState<number>(40);
   const [unitWeightG, setUnitWeightG] = useState<number>(900);
   const [lines, setLines] = useState<MotherDoughLineRecord[]>(INITIAL_LINES);
+  const [inputMode, setInputMode] = useState<FormulaInputMode>('pct');
+  const [gramWeightsById, setGramWeightsById] = useState<Record<string, number>>({});
 
   // DDT state
   const [tempUnit, setTempUnit] = useState<TempUnit>('F');
@@ -135,6 +217,8 @@ export default function BenchOSHomePage() {
       setActiveFormulaId(formula.id);
       setFormulaName(formula.name_en);
       setCheckedIds({});
+      setInputMode('pct');
+      setGramWeightsById({});
 
       if (formula.target_ddt_f) {
         const ddtF = Number(formula.target_ddt_f);
@@ -247,11 +331,39 @@ export default function BenchOSHomePage() {
     return () => listener.subscription.unsubscribe();
   }, [supabase, fetchSavedFormulas]);
 
+  const recalcPctsFromGrams = useCallback(
+    (
+      nextGrams: Record<string, number>,
+      currentLines: MotherDoughLineRecord[],
+      ingMap: Record<string, IngredientRecord>
+    ): MotherDoughLineRecord[] => {
+      const totalFlourG = currentLines.reduce(
+        (sum, l) =>
+          ingMap[l.ingredientId]?.isFlour
+            ? sum + Math.max(0, nextGrams[l.ingredientId] ?? 0)
+            : sum,
+        0
+      );
+      if (totalFlourG <= 0) return currentLines;
+
+      return currentLines.map((l) => {
+        const g = Math.max(0, nextGrams[l.ingredientId] ?? 0);
+        return {
+          ...l,
+          bakersPct: roundTo((g / totalFlourG) * 100, 2),
+        };
+      });
+    },
+    []
+  );
+
   const handleNewFormula = () => {
     setActiveFormulaId(null);
     setFormulaName('New Dough Formula');
     setIngredientsMap(DEFAULT_INGREDIENTS);
     setLines(INITIAL_LINES);
+    setInputMode('pct');
+    setGramWeightsById({});
     setCheckedIds({});
     setSaveNotice(null);
     setSaveError(null);
@@ -278,25 +390,55 @@ export default function BenchOSHomePage() {
       allergens: isFlour || isLevain ? ['Wheat'] : [],
     };
 
-    setIngredientsMap((prev) => ({ ...prev, [customId]: newRecord }));
-    setLines((prev) => [
-      ...prev,
-      {
-        ingredientId: customId,
-        bakersPct: Number.isNaN(newIngPct) ? 0 : Math.max(0, newIngPct),
-        stage: isLevain ? 'levain' : 'base_mix',
-        prepOffsetDays: isLevain ? -1 : 0,
-      },
-    ]);
+    const nextIngMap = { ...ingredientsMap, [customId]: newRecord };
+    const safeAmt = Number.isNaN(newIngAmount) ? 0 : Math.max(0, newIngAmount);
+    const newLine: MotherDoughLineRecord = {
+      ingredientId: customId,
+      bakersPct: inputMode === 'pct' ? safeAmt : 0,
+      stage: isLevain ? 'levain' : 'base_mix',
+      prepOffsetDays: isLevain ? -1 : 0,
+    };
+
+    const appendedLines = [...lines, newLine];
+    setIngredientsMap(nextIngMap);
+
+    if (inputMode === 'grams') {
+      const nextGrams = { ...gramWeightsById, [customId]: safeAmt };
+      setGramWeightsById(nextGrams);
+      setLines(recalcPctsFromGrams(nextGrams, appendedLines, nextIngMap));
+    } else {
+      setLines(appendedLines);
+    }
 
     setNewIngName('');
-    setNewIngPct(10);
+    setNewIngAmount(inputMode === 'grams' ? 100 : 10);
     setNewIngRole('inclusion');
     setShowAddIngredient(false);
   };
 
   const handleRemoveLine = (ingredientId: string) => {
-    setLines((prev) => prev.filter((l) => l.ingredientId !== ingredientId));
+    const remaining = lines.filter((l) => l.ingredientId !== ingredientId);
+    if (inputMode === 'grams') {
+      const nextGrams = { ...gramWeightsById };
+      delete nextGrams[ingredientId];
+      setGramWeightsById(nextGrams);
+      setLines(recalcPctsFromGrams(nextGrams, remaining, ingredientsMap));
+    } else {
+      setLines(remaining);
+    }
+  };
+
+  const handleMoveLine = (ingredientId: string, direction: 'up' | 'down') => {
+    setLines((prev) => {
+      const idx = prev.findIndex((l) => l.ingredientId === ingredientId);
+      if (idx === -1) return prev;
+      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(idx, 1);
+      next.splice(targetIdx, 0, moved);
+      return next;
+    });
   };
 
   const handleSaveClick = async () => {
@@ -388,7 +530,7 @@ export default function BenchOSHomePage() {
         setActiveFormulaId(doughId);
       }
 
-      // 4. Replace formula lines
+      // 4. Replace formula lines (preserving custom sort_order)
       await supabase
         .from('mother_dough_lines')
         .delete()
@@ -454,7 +596,19 @@ export default function BenchOSHomePage() {
     setUserEmail(null);
   };
 
-  const targetBaseDoughG = Math.max(0, unitCount * unitWeightG);
+  const gramsModeTotalG = useMemo(
+    () =>
+      lines.reduce(
+        (sum, l) => sum + Math.max(0, gramWeightsById[l.ingredientId] ?? 0),
+        0
+      ),
+    [lines, gramWeightsById]
+  );
+
+  const targetBaseDoughG =
+    inputMode === 'grams'
+      ? Math.max(0, gramsModeTotalG)
+      : Math.max(0, unitCount * unitWeightG);
 
   const motherDough: MotherDoughRecord = useMemo(
     () => ({
@@ -477,6 +631,53 @@ export default function BenchOSHomePage() {
     () => scaleMotherDough(motherDough, ingredientsMap, targetBaseDoughG),
     [motherDough, ingredientsMap, targetBaseDoughG]
   );
+
+  const handleSwitchInputMode = (nextMode: FormulaInputMode) => {
+    if (nextMode === inputMode) return;
+    if (nextMode === 'grams') {
+      const snapshot: Record<string, number> = {};
+      for (const l of scaled.lines) {
+        snapshot[l.ingredientId] = roundTo(l.weightG, 1);
+      }
+      setGramWeightsById(snapshot);
+      setNewIngAmount(100);
+    } else {
+      setNewIngAmount(10);
+    }
+    setInputMode(nextMode);
+  };
+
+  const handleUnitCountChange = (nextCount: number) => {
+    setUnitCount(nextCount);
+    if (inputMode === 'grams') {
+      const nextScaled = scaleMotherDough(
+        motherDough,
+        ingredientsMap,
+        Math.max(0, nextCount * unitWeightG)
+      );
+      const nextGrams: Record<string, number> = {};
+      for (const l of nextScaled.lines) {
+        nextGrams[l.ingredientId] = roundTo(l.weightG, 1);
+      }
+      setGramWeightsById(nextGrams);
+    }
+  };
+
+  const handleUnitWeightChange = (nextWeightG: number) => {
+    setUnitWeightG(nextWeightG);
+    if (inputMode === 'grams') {
+      const nextScaled = scaleMotherDough(
+        motherDough,
+        ingredientsMap,
+        Math.max(0, unitCount * nextWeightG)
+      );
+      const nextGrams: Record<string, number> = {};
+      for (const l of nextScaled.lines) {
+        nextGrams[l.ingredientId] = roundTo(l.weightG, 1);
+      }
+      setGramWeightsById(nextGrams);
+    }
+  };
 
   const totalWaterWeightG = useMemo(() => {
     const waterLine = scaled.lines.find(
@@ -527,6 +728,13 @@ export default function BenchOSHomePage() {
           : l
       )
     );
+  };
+
+  const updateGrams = (ingredientId: string, nextGramsVal: number) => {
+    const safeVal = Number.isNaN(nextGramsVal) ? 0 : Math.max(0, nextGramsVal);
+    const nextGrams = { ...gramWeightsById, [ingredientId]: safeVal };
+    setGramWeightsById(nextGrams);
+    setLines((prev) => recalcPctsFromGrams(nextGrams, prev, ingredientsMap));
   };
 
   const handleNormalizeFlours = () => {
@@ -763,23 +971,25 @@ export default function BenchOSHomePage() {
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
               <label className="block">
                 <span className={`text-xs font-semibold ${mutedText}`}>Loaves / Units</span>
-                <input
-                  type="number"
+                <DecimalInput
+                  integerOnly
                   min={1}
+                  placeholder="40"
                   value={unitCount}
-                  onChange={(e) => setUnitCount(Number(e.target.value))}
+                  onChange={handleUnitCountChange}
+                  ariaLabel="Loaves or Units"
                   className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-lg font-bold outline-none ${inputCls}`}
                 />
               </label>
 
               <label className="block">
                 <span className={`text-xs font-semibold ${mutedText}`}>Unit Weight (g)</span>
-                <input
-                  type="number"
-                  min={50}
-                  step={10}
+                <DecimalInput
+                  min={1}
+                  placeholder="900"
                   value={unitWeightG}
-                  onChange={(e) => setUnitWeightG(Number(e.target.value))}
+                  onChange={handleUnitWeightChange}
+                  ariaLabel="Unit Weight in grams"
                   className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-lg font-bold outline-none ${inputCls}`}
                 />
               </label>
@@ -801,25 +1011,56 @@ export default function BenchOSHomePage() {
             </div>
           </div>
 
-          {/* Formula Table (Tap-to-Check + Custom Ingredients) */}
+          {/* Formula Table (Tap-to-Check + Custom Ingredients + Reorder + Grams Mode) */}
           <div className={`rounded-2xl border p-5 shadow-sm ${cardCls}`}>
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-base font-bold">Formula &amp; Bench Checklist</h3>
                 <p className={`text-xs ${mutedText}`}>
-                  Tap any row to check off while scaling. Edit % to adjust live.
+                  {inputMode === 'pct'
+                    ? 'Tap any row to check off while scaling. Edit % or use ↑/↓ to reorder.'
+                    : 'Enter weights in grams — Baker’s % updates automatically from total flour.'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {Math.abs(flourSum - 100) > 0.05 && (
+                {/* Baker's % vs Grams (g) Toggle */}
+                <div
+                  className={`flex rounded-lg border p-0.5 text-xs font-semibold ${
+                    benchMode ? 'border-zinc-700 bg-zinc-900' : 'border-stone-200 bg-stone-100'
+                  }`}
+                >
                   <button
+                    type="button"
+                    onClick={() => handleSwitchInputMode('pct')}
+                    className={`rounded-md px-2.5 py-1 transition ${
+                      inputMode === 'pct' ? 'bg-amber-500 text-stone-950' : mutedText
+                    }`}
+                  >
+                    Baker&apos;s %
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchInputMode('grams')}
+                    className={`rounded-md px-2.5 py-1 transition ${
+                      inputMode === 'grams' ? 'bg-amber-500 text-stone-950' : mutedText
+                    }`}
+                  >
+                    Grams (g)
+                  </button>
+                </div>
+
+                {inputMode === 'pct' && Math.abs(flourSum - 100) > 0.05 && (
+                  <button
+                    type="button"
                     onClick={handleNormalizeFlours}
                     className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-stone-950 hover:bg-amber-400"
                   >
                     Normalize Flours ({flourSum.toFixed(1)}% → 100%)
                   </button>
                 )}
+
                 <button
+                  type="button"
                   onClick={() => setShowAddIngredient((s) => !s)}
                   className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
                     benchMode
@@ -860,15 +1101,18 @@ export default function BenchOSHomePage() {
                   <option value="levain">Levain (100% Hyd.)</option>
                 </select>
                 <div className="flex items-center gap-1 sm:col-span-2">
-                  <input
-                    type="number"
-                    step="0.5"
-                    min="0"
-                    value={newIngPct}
-                    onChange={(e) => setNewIngPct(Number(e.target.value))}
+                  <DecimalInput
+                    min={0}
+                    value={newIngAmount}
+                    onChange={setNewIngAmount}
+                    ariaLabel={
+                      inputMode === 'grams' ? 'New ingredient grams' : 'New ingredient percent'
+                    }
                     className={`w-full rounded-lg border px-2 py-1.5 text-right font-mono text-xs font-semibold outline-none ${inputCls}`}
                   />
-                  <span className={`text-xs font-semibold ${mutedText}`}>%</span>
+                  <span className={`text-xs font-semibold ${mutedText}`}>
+                    {inputMode === 'grams' ? 'g' : '%'}
+                  </span>
                 </div>
                 <button
                   type="submit"
@@ -880,24 +1124,31 @@ export default function BenchOSHomePage() {
             )}
 
             <div className="divide-y divide-stone-200/20">
-              {scaled.lines.map((line) => {
+              {scaled.lines.map((line, idx) => {
                 const isChecked = Boolean(checkedIds[line.ingredientId]);
+                const isFirst = idx === 0;
+                const isLast = idx === scaled.lines.length - 1;
+
                 return (
                   <div
                     key={line.ingredientId}
                     onClick={() => toggleCheck(line.ingredientId)}
-                    className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 transition ${
+                    className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl px-2 sm:px-3 transition ${
                       benchMode ? 'py-4 hover:bg-zinc-800/60' : 'py-3 hover:bg-stone-50'
                     } ${isChecked ? 'opacity-45 line-through' : ''}`}
                   >
-                    <div className="flex items-center gap-3">
+                    <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
                       {isChecked ? (
                         <CheckCircle2 className="h-6 w-6 shrink-0 text-emerald-500" />
                       ) : (
                         <Circle className={`h-6 w-6 shrink-0 ${mutedText}`} />
                       )}
-                      <div>
-                        <div className={benchMode ? 'text-lg font-bold' : 'text-sm font-semibold'}>
+                      <div className="min-w-0">
+                        <div
+                          className={`truncate ${
+                            benchMode ? 'text-lg font-bold' : 'text-sm font-semibold'
+                          }`}
+                        >
                           {line.nameEn}
                         </div>
                         <div className={`text-xs ${mutedText}`}>
@@ -911,31 +1162,77 @@ export default function BenchOSHomePage() {
                     </div>
 
                     <div
-                      className="flex items-center gap-2 sm:gap-3"
+                      className="flex shrink-0 items-center gap-1.5 sm:gap-2.5"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          step="0.5"
-                          value={line.bakersPct}
-                          onChange={(e) =>
-                            updatePct(line.ingredientId, Number(e.target.value))
-                          }
-                          className={`w-20 rounded-lg border px-2 py-1 text-right font-mono text-sm font-semibold outline-none ${inputCls}`}
-                        />
-                        <span className={`text-xs font-semibold ${mutedText}`}>%</span>
+                      {/* Reorder Up / Down */}
+                      <div className="flex items-center gap-0.5">
+                        <button
+                          type="button"
+                          disabled={isFirst}
+                          onClick={() => handleMoveLine(line.ingredientId, 'up')}
+                          title="Move ingredient up"
+                          aria-label={`Move ${line.nameEn} up`}
+                          className={`rounded p-1 transition hover:bg-amber-500/15 hover:text-amber-500 disabled:opacity-25 disabled:hover:bg-transparent ${mutedText}`}
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isLast}
+                          onClick={() => handleMoveLine(line.ingredientId, 'down')}
+                          title="Move ingredient down"
+                          aria-label={`Move ${line.nameEn} down`}
+                          className={`rounded p-1 transition hover:bg-amber-500/15 hover:text-amber-500 disabled:opacity-25 disabled:hover:bg-transparent ${mutedText}`}
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </button>
                       </div>
 
-                      <div
-                        className={`w-24 text-right font-mono font-bold sm:w-28 ${
-                          benchMode ? 'text-xl text-amber-400' : 'text-base'
-                        }`}
-                      >
-                        {Math.round(line.weightG).toLocaleString()} g
-                      </div>
+                      {inputMode === 'pct' ? (
+                        <>
+                          <div className="flex items-center gap-1">
+                            <DecimalInput
+                              min={0}
+                              value={line.bakersPct}
+                              onChange={(val) => updatePct(line.ingredientId, val)}
+                              ariaLabel={`${line.nameEn} percent`}
+                              className={`w-20 rounded-lg border px-2 py-1 text-right font-mono text-sm font-semibold outline-none ${inputCls}`}
+                            />
+                            <span className={`text-xs font-semibold ${mutedText}`}>%</span>
+                          </div>
+
+                          <div
+                            className={`w-20 text-right font-mono font-bold sm:w-24 ${
+                              benchMode ? 'text-xl text-amber-400' : 'text-base'
+                            }`}
+                          >
+                            {Math.round(line.weightG).toLocaleString()} g
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div
+                            className={`w-16 text-right font-mono text-xs font-semibold ${mutedText}`}
+                          >
+                            {line.bakersPct.toFixed(1)}%
+                          </div>
+
+                          <div className="flex items-center gap-1">
+                            <DecimalInput
+                              min={0}
+                              value={gramWeightsById[line.ingredientId] ?? 0}
+                              onChange={(val) => updateGrams(line.ingredientId, val)}
+                              ariaLabel={`${line.nameEn} grams`}
+                              className={`w-24 rounded-lg border px-2 py-1 text-right font-mono text-sm font-bold outline-none ${inputCls}`}
+                            />
+                            <span className={`text-xs font-semibold ${mutedText}`}>g</span>
+                          </div>
+                        </>
+                      )}
 
                       <button
+                        type="button"
                         onClick={() => handleRemoveLine(line.ingredientId)}
                         title="Remove ingredient"
                         className={`rounded-lg p-1.5 transition hover:bg-red-500/15 hover:text-red-500 ${mutedText}`}
@@ -1017,11 +1314,11 @@ export default function BenchOSHomePage() {
               ].map((field) => (
                 <label key={field.label} className="block">
                   <span className={`text-xs font-semibold ${mutedText}`}>{field.label}</span>
-                  <input
-                    type="number"
-                    step="0.5"
+                  <DecimalInput
+                    allowNegative
                     value={field.val}
-                    onChange={(e) => field.set(Number(e.target.value))}
+                    onChange={field.set}
+                    ariaLabel={field.label}
                     className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-base font-bold outline-none ${inputCls}`}
                   />
                 </label>
