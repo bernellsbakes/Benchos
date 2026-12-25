@@ -7,11 +7,13 @@ import {
   DollarSign,
   Flame,
   Layers,
+  Lock,
+  Printer,
   Scale,
   Snowflake,
   Sparkles,
   Tag,
-  Users,
+  Timer,
 } from 'lucide-react';
 
 const FEATURES = [
@@ -19,37 +21,49 @@ const FEATURES = [
     icon: Scale,
     title: 'Formula Bench & Bench Mode',
     description:
-      'Switch between Baker’s % and direct gram entry, reorder ingredients to match your mix order, and tap rows off in dark high-contrast Bench Mode.',
+      'Toggle between Baker’s % and direct grams, reorder mix steps, save custom default batch weights, and tap rows off in dark high-contrast Bench Mode.',
+  },
+  {
+    icon: Timer,
+    title: 'Multi-Stage Dough & Bake Timers',
+    description:
+      'Save custom autolyse, mix, coil fold, bulk, and steam/dry bake stages per formula. Run multiple doughs at once in a floating timer dock with +5m/+15m extensions and chime alerts.',
   },
   {
     icon: Camera,
     title: 'Photo & Link Recipe Importer',
     description:
-      'Snap a photo of a handwritten notebook or paste a recipe URL. BenchOS extracts every ingredient and converts cups, spoons, and ounces straight to grams.',
+      'Snap a photo of a handwritten notebook or paste any recipe URL. BenchOS extracts ingredients and converts cups, spoons, and ounces straight to grams.',
   },
   {
     icon: Flame,
     title: 'DDT & Smart Ice-Water Splitter',
     description:
-      'Hit your target Desired Dough Temperature year-round with 3- or 4-factor math and automatic ice-vs-tap-water splits when the kitchen runs warm.',
+      'Dial in Desired Dough Temperature year-round with 3- or 4-factor math, overnight liquid levain builds, and automatic ice-vs-tap-water splits.',
+  },
+  {
+    icon: Calendar,
+    title: 'Bake Day Planner & Live Tablet Sync',
+    description:
+      'Schedule retail pars and wholesale runs, split bowls to your mixer capacity, log post-bake actual yields, and sync bowl checklists live across kitchen tablets.',
   },
   {
     icon: Layers,
-    title: 'Sub-Recipes & Bake Day Planner',
+    title: 'Sub-Recipes & Multi-Day Prep',
     description:
-      'Build fillings, glazes, and inclusions once, attach them to SKUs by gram or dough percentage, and roll multi-day prep offsets into one bake sheet.',
+      'Build fillings, glazes, and inclusions once, attach them to SKUs by gram or dough percentage, and roll multi-day prep offsets into one master pull.',
   },
   {
-    icon: DollarSign,
-    title: 'Costing, Margins & Labels',
+    icon: Printer,
+    title: 'FDA Big 9 Labels & Bilingual Sheets',
     description:
-      'Track true ingredient cost per unit alongside live retail and wholesale margins, and generate clean ingredient and allergen label lists automatically.',
+      'Generate descending-weight FDA allergen labels with copy-ready Zebra/Dymo/Rollo thermal text, Cottage Food footers, multi-size SKUs, and printable EN/ES bench sheets.',
   },
   {
-    icon: Users,
-    title: 'Team Roles & Daily Operations',
+    icon: Lock,
+    title: 'Costing, Daily P&L & Manager PIN',
     description:
-      'Invite bakers with role-based onboarding, store English and Spanish ingredient names side by side, and sync saved batch sizes across phone and bench.',
+      'Price ingredients per kg or 50 lb bag, track retail and wholesale net margins, monitor daily overhead break-even, and protect financials behind a 4-digit Manager PIN.',
   },
 ];
 
@@ -62,11 +76,12 @@ const PRICING_TIERS = [
     featured: false,
     cta: 'Start Cottage Plan',
     features: [
-      'Unlimited saved dough formulas & batch sizes',
-      'Baker’s % & gram entry with Bench Mode',
-      'DDT calculator & Smart Ice-Water Splitter',
+      'Unlimited saved formulas, batch sizes & custom product weights',
+      'Multi-stage dough & bake timers with floating dock',
+      'Baker’s % & gram entry with high-contrast Bench Mode',
+      'DDT calculator, overnight levain & Smart Ice-Water Splitter',
       'Photo & URL cup-to-gram recipe importer',
-      'Sub-recipes & allergen label generator',
+      'FDA Big 9 allergen labels, thermal export & Cottage disclaimer',
     ],
   },
   {
@@ -78,10 +93,11 @@ const PRICING_TIERS = [
     cta: 'Start Retail Plan',
     features: [
       'Everything in Cottage',
-      'Bake Day Planner with multi-day prep offsets',
-      'Ingredient costing & margin tracking',
-      'Bilingual English / Spanish ingredient names',
-      'Up to 5 team members with role invites',
+      'Bake Day Planner with mixer bowl splits & post-bake actuals',
+      'Live multi-tablet bowl checklist sync (Realtime)',
+      'Sub-recipes, fillings & multi-day prep rollups',
+      'Ingredient costing, daily P&L break-even & Manager PIN lock',
+      'Printable bilingual EN / ES bench sheets & up to 5 team seats',
     ],
   },
   {
@@ -93,9 +109,10 @@ const PRICING_TIERS = [
     cta: 'Start Wholesale Plan',
     features: [
       'Everything in Retail',
-      'Unlimited SKUs & fast wholesale catalog search',
-      'Full Operations dashboard & production logs',
-      'Unlimited team seats & role-based access',
+      'Unlimited multi-size SKUs & wholesale catalog search',
+      'Wholesale tier discounts & split retail/wholesale P&L tracking',
+      'Full Operations dashboard & production history logs',
+      'Unlimited team seats & role-based onboarding links',
       'Priority onboarding & support',
     ],
   },
@@ -161,8 +178,9 @@ export default function LandingPage() {
 
             <p className="max-w-xl text-base leading-relaxed text-stone-300 sm:text-lg">
               BenchOS replaces scattered spreadsheets and flour-dusted notebooks with
-              one fast operating system—baker&apos;s math, photo-to-gram recipe
-              importing, DDT ice splits, bake day prep sheets, and real SKU margins.
+              one fast operating system—baker&apos;s math, multi-stage dough timers,
+              photo-to-gram importing, DDT ice splits, live tablet checklists, FDA
+              thermal labels, and PIN-protected margins.
             </p>
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -184,11 +202,11 @@ export default function LandingPage() {
             <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-2 text-xs text-stone-400">
               <span className="flex items-center gap-1.5">
                 <Check className="h-4 w-4 text-emerald-400" />
-                No credit card required to test the calculator
+                No credit card required to test the Formula Bench
               </span>
               <span className="flex items-center gap-1.5">
                 <Check className="h-4 w-4 text-emerald-400" />
-                Works on phone, tablet, and bench desktop
+                Syncs live across phones, bench tablets, and desktop
               </span>
             </div>
           </div>
@@ -256,6 +274,27 @@ export default function LandingPage() {
                   <div className="text-xs text-stone-400">Includes +10% buffer</div>
                 </div>
               </div>
+
+              {/* Active Dough Timer Preview Strip */}
+              <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase text-amber-400">
+                    <Timer className="h-3.5 w-3.5 shrink-0" />
+                    Active Stage · 4/8
+                  </div>
+                  <div className="truncate text-xs font-semibold text-stone-100">
+                    Coil Fold 2 — Target 78°F dough
+                  </div>
+                </div>
+                <div className="shrink-0 text-right">
+                  <div className="font-mono text-lg font-extrabold text-amber-300">
+                    18:42
+                  </div>
+                  <div className="text-[10px] font-semibold text-stone-400">
+                    +5m · Next Stage
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -266,14 +305,15 @@ export default function LandingPage() {
         <div className="mx-auto grid max-w-6xl gap-4 px-4 py-8 sm:grid-cols-3">
           <div className="flex items-start gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-400">
-              <Camera className="h-4 w-4" />
+              <Timer className="h-4 w-4" />
             </div>
             <div>
               <div className="text-sm font-bold text-stone-100">
-                1. Snap or Build Your Formula
+                1. Build, Scale &amp; Time Your Dough
               </div>
               <p className="mt-0.5 text-xs text-stone-400">
-                Import a cookbook page or enter Baker&apos;s % / grams directly.
+                Snap a recipe photo or enter Baker&apos;s %, lock in DDT water temp, and
+                start custom fold and bake timers.
               </p>
             </div>
           </div>
@@ -284,10 +324,11 @@ export default function LandingPage() {
             </div>
             <div>
               <div className="text-sm font-bold text-stone-100">
-                2. Plan Every Prep Day
+                2. Plan Bowls &amp; Sync Live
               </div>
               <p className="mt-0.5 text-xs text-stone-400">
-                Roll doughs, levains, fillings, and toppings into one bake sheet.
+                Split multi-day doughs, levains, and sub-recipes across mixer bowls with
+                real-time tablet checklists.
               </p>
             </div>
           </div>
@@ -298,10 +339,11 @@ export default function LandingPage() {
             </div>
             <div>
               <div className="text-sm font-bold text-stone-100">
-                3. Cost, Label &amp; Scale
+                3. Cost, Label &amp; Print
               </div>
               <p className="mt-0.5 text-xs text-stone-400">
-                Verify margins per loaf, print allergen labels, and invite your crew.
+                Track real unit margins behind a Manager PIN, print EN/ES bench sheets,
+                and export FDA thermal labels.
               </p>
             </div>
           </div>
@@ -315,21 +357,22 @@ export default function LandingPage() {
             Built for the Bench
           </div>
           <h2 className="mt-2 text-3xl font-extrabold tracking-tight text-stone-50 sm:text-4xl">
-            Every calculation a production bakery runs before sunrise.
+            Every calculation and timer a production bakery runs before sunrise.
           </h2>
           <p className="mt-3 text-sm leading-relaxed text-stone-400 sm:text-base">
-            Designed around real dough workflows—liquid levain builds, multi-day
-            sub-recipe prep, high-volume SKU catalogs, and clean mobile scaling.
+            Designed around real dough workflows—liquid levain builds, custom
+            fermentation stages, multi-size product weights, bilingual bench sheets,
+            and live daily P&amp;L.
           </p>
         </div>
 
-        <div className="mt-10 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="mt-10 grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
           {FEATURES.map((feat) => {
             const Icon = feat.icon;
             return (
               <div
                 key={feat.title}
-                className="rounded-2xl border border-stone-800 bg-stone-900/70 p-6 transition hover:border-amber-500/40"
+                className="rounded-2xl border border-stone-800 bg-stone-900/70 p-5 transition hover:border-amber-500/40"
               >
                 <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
                   <Icon className="h-5 w-5" />
@@ -337,7 +380,7 @@ export default function LandingPage() {
                 <h3 className="mt-4 text-base font-bold text-stone-100">
                   {feat.title}
                 </h3>
-                <p className="mt-2 text-sm leading-relaxed text-stone-400">
+                <p className="mt-2 text-xs leading-relaxed text-stone-400 sm:text-sm">
                   {feat.description}
                 </p>
               </div>
@@ -353,15 +396,16 @@ export default function LandingPage() {
       >
         <div className="mx-auto max-w-6xl px-4">
           <div className="mx-auto max-w-2xl text-center">
-            <div className="text-xs font-bold uppercase tracking-wider text-amber-400">
+            <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-amber-400">
+              <DollarSign className="h-3.5 w-3.5" />
               Simple Bakery Pricing
             </div>
             <h2 className="mt-2 text-3xl font-extrabold tracking-tight text-stone-50 sm:text-4xl">
               Plans that grow from home ovens to wholesale decks.
             </h2>
             <p className="mt-3 text-sm text-stone-400 sm:text-base">
-              Start free on the Formula Bench. Upgrade when you are ready to save
-              full production plans, costings, and team seats.
+              Test the Formula Bench free. Upgrade when you are ready to save full
+              production plans, live bowl checklists, costings, and team seats.
             </p>
           </div>
 
