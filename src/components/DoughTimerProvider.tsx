@@ -163,7 +163,7 @@ export function DoughTimerProvider({
 }) {
   const pathname = usePathname() ?? '';
   const [timers, setTimers] = useState<ActiveDoughTimer[]>([]);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [nowMs, setNowMs] = useState<number>(0);
   const [minimized, setMinimized] = useState<boolean>(false);
   const [muted, setMuted] = useState<boolean>(false);
 
@@ -174,14 +174,16 @@ export function DoughTimerProvider({
   timersRef.current = timers;
   mutedRef.current = muted;
 
-  // Hydrate active timers from localStorage on mount
+  // Hydrate active timers & clock from localStorage on client mount
   useEffect(() => {
+    const now = Date.now();
+    setNowMs(now);
+
     try {
       const raw = window.localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as ActiveDoughTimer[];
         if (Array.isArray(parsed)) {
-          const now = Date.now();
           const reconciled = parsed.map((t) => {
             if (t.status === 'running' && t.endsAtMs !== null && now >= t.endsAtMs) {
               return {
@@ -468,7 +470,7 @@ export function DoughTimerProvider({
                   const step = t.steps[t.currentStepIndex];
                   const nextStep = t.steps[t.currentStepIndex + 1];
                   const liveSec =
-                    t.status === 'running' && t.endsAtMs !== null
+                    t.status === 'running' && t.endsAtMs !== null && nowMs > 0
                       ? Math.max(0, Math.ceil((t.endsAtMs - nowMs) / 1000))
                       : t.remainingSec;
 
