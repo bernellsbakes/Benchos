@@ -132,9 +132,10 @@ function DecimalInput({
       inputMode={integerOnly ? 'numeric' : 'decimal'}
       placeholder={placeholder}
       value={displayValue}
-      onFocus={() => {
+      onFocus={(e) => {
         setFocused(true);
         setDraft(value === 0 ? '' : String(value));
+        e.currentTarget.select();
       }}
       onBlur={() => {
         setFocused(false);
@@ -183,10 +184,23 @@ export default function LabelsAndBenchPage() {
   const [metaSaveMsg, setMetaSaveMsg] = useState<string | null>(null);
   const [adjustWaterForBakeLoss, setAdjustWaterForBakeLoss] = useState(true);
 
-  // Per-session overrides for quick label/bench previews
+  // Per-session overrides for custom raw weight & bake loss
+  const [rawWeightOverride, setRawWeightOverride] = useState<
+    Record<string, number>
+  >({});
   const [labelBakeLossOverride, setLabelBakeLossOverride] = useState<
     Record<string, number>
   >({});
+  const [savingWeight, setSavingWeight] = useState(false);
+  const [weightSaveMsg, setWeightSaveMsg] = useState<string | null>(null);
+
+  // Create New Custom-Weight SKU inline form
+  const [showNewSizeForm, setShowNewSizeForm] = useState(false);
+  const [newSkuName, setNewSkuName] = useState('');
+  const [newSkuWeightG, setNewSkuWeightG] = useState<number>(450);
+  const [newSkuBakeLossPct, setNewSkuBakeLossPct] = useState<number>(12);
+  const [creatingSku, setCreatingSku] = useState(false);
+
   const [benchUnits, setBenchUnits] = useState<number>(24);
   const [bilingualMode, setBilingualMode] = useState<boolean>(false);
   const [bakeDateLabel, setBakeDateLabel] = useState<string>('');
@@ -258,7 +272,7 @@ export default function LabelsAndBenchPage() {
           supabase
             .from('mother_doughs')
             .select(
-              'id, name_en, name_es, dough_type, target_ddt_f, uses_levain, levain_hydration_pct, levain_seed_pct, levain_scrape_buffer_pct, round_up_whole_patons, paton_dough_weight_g, paton_butter_weight_g, trim_scrap_pct'
+              'id, name_en, name_es, dough_type, target_ddt_f, default_unit_weight_g, uses_levain, levain_hydration_pct, levain_seed_pct, levain_scrape_buffer_pct, round_up_whole_patons, paton_dough_weight_g, paton_butter_weight_g, trim_scrap_pct'
             )
             .eq('bakery_id', activeBakeryId)
             .order('name_en', { ascending: true }),
@@ -336,6 +350,12 @@ export default function LabelsAndBenchPage() {
         );
 
         const doughs = doughRes.data ?? [];
+        const defaultWeightByDoughId = new Map<string, number>();
+        for (const d of doughs) {
+          const w = Number(d.default_unit_weight_g ?? 0);
+          if (w > 0) defaultWeightByDoughId.set(d.id, w);
+        }
+
         const linesByDough = new Map<string, MotherDoughLineRecord[]>();
 
         if (doughs.length > 0) {
@@ -442,7 +462,11 @@ export default function LabelsAndBenchPage() {
           motherDoughId: s.mother_dough_id,
           nameEn: s.name_en,
           nameEs: s.name_es ?? null,
-          unitRawWeightG: Number(s.unit_raw_weight_g ?? 900),
+          unitRawWeightG: Number(
+            s.unit_raw_weight_g ??
+              defaultWeightByDoughId.get(s.mother_dough_id) ??
+              900
+          ),
           bakeLossPct: Number(s.bake_loss_pct ?? 12),
           unitsPerPaton:
             s.units_per_paton != null ? Number(s.units_per_paton) : null,
@@ -459,7 +483,7 @@ export default function LabelsAndBenchPage() {
             motherDoughId: f.id,
             nameEn: f.nameEn,
             nameEs: f.nameEs ?? null,
-            unitRawWeightG: 900,
+            unitRawWeightG: defaultWeightByDoughId.get(f.id) ?? 900,
             bakeLossPct: 12,
             unitsPerPaton: null,
             isScrapSink: false,
@@ -534,13 +558,18 @@ export default function LabelsAndBenchPage() {
 
   const effectiveSku = useMemo(() => {
     if (!selectedSku) return null;
+    const overrideWeight = rawWeightOverride[selectedSku.id];
     const overrideLoss = labelBakeLossOverride[selectedSku.id];
     return {
       ...selectedSku,
+      unitRawWeightG:
+        overrideWeight !== undefined
+          ? Math.max(1, overrideWeight)
+          : selectedSku.unitRawWeightG,
       bakeLossPct:
         overrideLoss !== undefined ? overrideLoss : selectedSku.bakeLossPct,
     };
-  }, [selectedSku, labelBakeLossOverride]);
+  }, [selectedSku, rawWeightOverride, labelBakeLossOverride]);
 
   const fdaLabel: FdaLabelOutput | null = useMemo(() => {
     if (!effectiveSku || !selectedMotherDough) return null;
@@ -687,6 +716,145 @@ export default function LabelsAndBenchPage() {
     subRecipesById,
   ]);
 
+  const handleSaveUnitWeight = async () => {
+    if (!bakeryId || !effectiveSku) return;
+    const cleanWeight = Math.max(1, roundTo(effectiveSku.unitRawWeightG, 1));
+    const cleanBakeLoss = Math.max(0, roundTo(effectiveSku.bakeLossPct, 1));
+
+    setSavingWeight(true);
+    setWeightSaveMsg(null);
+    setError(null);
+
+    try {
+      const isVirtual = effectiveSku.id.startsWith('virtual_');
+
+      if (isVirtual) {
+        const { error: updErr } = await supabase
+          .from('mother_doughs')
+          .update({
+            default_unit_weight_g: cleanWeight,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', effectiveSku.motherDoughId)
+          .eq('bakery_id', bakeryId);
+
+        if (updErr) throw new Error(updErr.message);
+      } else {
+        const { error: updErr } = await supabase
+          .from('skus')
+          .update({
+            unit_raw_weight_g: cleanWeight,
+            bake_loss_pct: cleanBakeLoss,
+          })
+          .eq('id', effectiveSku.id)
+          .eq('bakery_id', bakeryId);
+
+        if (updErr) throw new Error(updErr.message);
+      }
+
+      setSkus((prev) =>
+        prev.map((s) =>
+          s.id === effectiveSku.id
+            ? {
+                ...s,
+                unitRawWeightG: cleanWeight,
+                bakeLossPct: cleanBakeLoss,
+              }
+            : s
+        )
+      );
+      setWeightSaveMsg(`Saved ${cleanWeight}g!`);
+      setTimeout(() => setWeightSaveMsg(null), 3000);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to save custom product weight.'
+      );
+    } finally {
+      setSavingWeight(false);
+    }
+  };
+
+  const handleCreateCustomSizeSku = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bakeryId || !selectedMotherDough) return;
+
+    const cleanName = newSkuName.trim();
+    const cleanWeight = Math.max(1, roundTo(newSkuWeightG, 1));
+    const cleanLoss = Math.max(0, roundTo(newSkuBakeLossPct, 1));
+
+    if (!cleanName) {
+      setError('Enter a name for the custom-weight product.');
+      return;
+    }
+
+    setCreatingSku(true);
+    setError(null);
+    setWeightSaveMsg(null);
+
+    try {
+      const { data: inserted, error: insErr } = await supabase
+        .from('skus')
+        .insert({
+          bakery_id: bakeryId,
+          mother_dough_id: selectedMotherDough.id,
+          name_en: cleanName,
+          unit_raw_weight_g: cleanWeight,
+          bake_loss_pct: cleanLoss,
+          is_scrap_sink: false,
+          oven_units_per_load: 1,
+          rack_units_per_pan: 1,
+          active: true,
+        })
+        .select(
+          'id, mother_dough_id, name_en, name_es, unit_raw_weight_g, bake_loss_pct, units_per_paton, is_scrap_sink, oven_units_per_load, rack_units_per_pan'
+        )
+        .single();
+
+      if (insErr || !inserted) {
+        throw new Error(insErr?.message || 'Failed to create custom-weight SKU.');
+      }
+
+      const createdSku: SkuRecord = {
+        id: inserted.id,
+        motherDoughId: inserted.mother_dough_id,
+        nameEn: inserted.name_en,
+        nameEs: inserted.name_es ?? null,
+        unitRawWeightG: Number(inserted.unit_raw_weight_g ?? cleanWeight),
+        bakeLossPct: Number(inserted.bake_loss_pct ?? cleanLoss),
+        unitsPerPaton:
+          inserted.units_per_paton != null
+            ? Number(inserted.units_per_paton)
+            : null,
+        isScrapSink: Boolean(inserted.is_scrap_sink),
+        ovenUnitsPerLoad: Number(inserted.oven_units_per_load ?? 1),
+        rackUnitsPerPan: Number(inserted.rack_units_per_pan ?? 1),
+        additions: [],
+      };
+
+      setSkus((prev) =>
+        [
+          ...prev.filter((s) => s.id !== `virtual_${selectedMotherDough.id}`),
+          createdSku,
+        ].sort((a, b) => a.nameEn.localeCompare(b.nameEn))
+      );
+      setSelectedSkuId(createdSku.id);
+      setShowNewSizeForm(false);
+      setNewSkuName('');
+      setWeightSaveMsg(`Created "${createdSku.nameEn}" (${cleanWeight}g)!`);
+      setTimeout(() => setWeightSaveMsg(null), 3500);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to create custom-weight SKU.'
+      );
+    } finally {
+      setCreatingSku(false);
+    }
+  };
+
   const updateBakeryMeta = (patch: Partial<LabelBakeryMeta>) => {
     setBakeryMeta((prev) => ({ ...prev, ...patch }));
     setMetaSaveMsg(null);
@@ -731,7 +899,9 @@ export default function LabelsAndBenchPage() {
       setCopiedId(effectiveSku.id);
       setTimeout(() => setCopiedId(null), 2000);
     } catch {
-      setError('Could not access clipboard. You can select and copy the thermal text box directly.');
+      setError(
+        'Could not access clipboard. You can select and copy the thermal text box directly.'
+      );
     }
   };
 
@@ -862,101 +1032,222 @@ export default function LabelsAndBenchPage() {
           </div>
         ) : (
           <>
-            {/* Screen-only SKU Selector Bar */}
-            <section className="print:hidden bg-stone-900 border border-stone-800 rounded-xl p-4 flex flex-wrap items-end justify-between gap-4">
-              <div className="flex-1 min-w-[240px]">
-                <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
-                  Select SKU / Formula
-                </label>
-                <select
-                  value={selectedSkuId}
-                  onChange={(e) => setSelectedSkuId(e.target.value)}
-                  className="w-full rounded-lg bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+            {/* Screen-only SKU Selector & Custom Weight Bar */}
+            <section className="print:hidden bg-stone-900 border border-stone-800 rounded-xl p-4 space-y-4">
+              <div className="flex flex-wrap items-end justify-between gap-4">
+                <div className="flex-1 min-w-[220px]">
+                  <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
+                    Select SKU / Formula
+                  </label>
+                  <select
+                    value={selectedSkuId}
+                    onChange={(e) => {
+                      setSelectedSkuId(e.target.value);
+                      setWeightSaveMsg(null);
+                    }}
+                    className="w-full rounded-lg bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                  >
+                    {skus.map((s) => {
+                      const shownWeight =
+                        rawWeightOverride[s.id] !== undefined
+                          ? Math.max(1, rawWeightOverride[s.id])
+                          : s.unitRawWeightG;
+                      return (
+                        <option key={s.id} value={s.id}>
+                          {s.nameEn} ({shownWeight}g raw)
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                {effectiveSku && (
+                  <div className="flex flex-wrap items-end gap-2">
+                    <div className="w-32">
+                      <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
+                        Raw Weight (g)
+                      </label>
+                      <DecimalInput
+                        min={1}
+                        placeholder="900"
+                        value={effectiveSku.unitRawWeightG}
+                        onChange={(v) => {
+                          setWeightSaveMsg(null);
+                          setRawWeightOverride((prev) => ({
+                            ...prev,
+                            [effectiveSku.id]: v,
+                          }));
+                        }}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleSaveUnitWeight}
+                      disabled={savingWeight}
+                      className="px-3 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-bold text-stone-950 transition cursor-pointer"
+                    >
+                      {savingWeight ? 'Saving...' : 'Save Weight'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowNewSizeForm((prev) => !prev);
+                        setNewSkuName(
+                          selectedMotherDough
+                            ? `${selectedMotherDough.nameEn} (Custom)`
+                            : ''
+                        );
+                        setNewSkuWeightG(effectiveSku.unitRawWeightG);
+                        setNewSkuBakeLossPct(effectiveSku.bakeLossPct);
+                      }}
+                      className="px-3 py-2 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-xs font-semibold text-amber-300 transition cursor-pointer"
+                    >
+                      {showNewSizeForm ? 'Cancel' : '+ New Size SKU'}
+                    </button>
+                  </div>
+                )}
+
+                {activeTab === 'labels' && effectiveSku && (
+                  <>
+                    <div className="w-28">
+                      <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
+                        Bake Loss (%)
+                      </label>
+                      <DecimalInput
+                        value={effectiveSku.bakeLossPct}
+                        onChange={(v) =>
+                          setLabelBakeLossOverride((prev) => ({
+                            ...prev,
+                            [effectiveSku.id]: v,
+                          }))
+                        }
+                      />
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-stone-300 pb-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={adjustWaterForBakeLoss}
+                        onChange={(e) =>
+                          setAdjustWaterForBakeLoss(e.target.checked)
+                        }
+                        className="accent-amber-500"
+                      />
+                      Deduct bake loss from water
+                    </label>
+                  </>
+                )}
+
+                {activeTab === 'bench' && (
+                  <>
+                    <div className="w-28">
+                      <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
+                        Batch Units
+                      </label>
+                      <DecimalInput
+                        integerOnly
+                        min={1}
+                        placeholder="24"
+                        value={benchUnits}
+                        onChange={setBenchUnits}
+                      />
+                    </div>
+                    <div className="w-40">
+                      <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
+                        Bake Date
+                      </label>
+                      <input
+                        type="date"
+                        value={bakeDateLabel}
+                        onChange={(e) => setBakeDateLabel(e.target.value)}
+                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                      />
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-stone-300 pb-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={bilingualMode}
+                        onChange={(e) => setBilingualMode(e.target.checked)}
+                        className="accent-amber-500"
+                      />
+                      Bilingual EN / ES
+                    </label>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowIngredientEditor((prev) => !prev)}
+                  className="px-3 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-xs font-medium text-stone-200 transition cursor-pointer"
                 >
-                  {skus.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.nameEn} ({s.unitRawWeightG}g raw)
-                    </option>
-                  ))}
-                </select>
+                  {showIngredientEditor
+                    ? 'Hide Ingredient Allergen Editor'
+                    : 'Edit Ingredient Allergens & Sub-Declarations'}
+                </button>
               </div>
 
-              {activeTab === 'labels' && effectiveSku && (
-                <>
-                  <div className="w-32">
-                    <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
-                      Bake Loss (%)
-                    </label>
-                    <DecimalInput
-                      value={effectiveSku.bakeLossPct}
-                      onChange={(v) =>
-                        setLabelBakeLossOverride((prev) => ({
-                          ...prev,
-                          [effectiveSku.id]: v,
-                        }))
-                      }
-                    />
-                  </div>
-                  <label className="flex items-center gap-2 text-xs text-stone-300 pb-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={adjustWaterForBakeLoss}
-                      onChange={(e) =>
-                        setAdjustWaterForBakeLoss(e.target.checked)
-                      }
-                      className="accent-amber-500"
-                    />
-                    Deduct bake loss from water
-                  </label>
-                </>
+              {weightSaveMsg && (
+                <div className="text-xs font-semibold text-emerald-400">
+                  {weightSaveMsg}
+                </div>
               )}
 
-              {activeTab === 'bench' && (
-                <>
-                  <div className="w-32">
-                    <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
-                      Batch Units
-                    </label>
-                    <DecimalInput
-                      integerOnly
-                      min={1}
-                      placeholder="24"
-                      value={benchUnits}
-                      onChange={setBenchUnits}
-                    />
+              {/* Inline New Custom-Weight SKU Creator */}
+              {showNewSizeForm && selectedMotherDough && (
+                <form
+                  onSubmit={handleCreateCustomSizeSku}
+                  className="rounded-lg bg-stone-950 border border-amber-500/40 p-3.5 space-y-3"
+                >
+                  <div className="text-xs font-semibold text-amber-400">
+                    Create Custom-Weight Product from &ldquo;{selectedMotherDough.nameEn}&rdquo;
                   </div>
-                  <div className="w-40">
-                    <label className="block text-xs uppercase tracking-wider text-stone-400 mb-1">
-                      Bake Date
-                    </label>
-                    <input
-                      type="date"
-                      value={bakeDateLabel}
-                      onChange={(e) => setBakeDateLabel(e.target.value)}
-                      className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                    <div className="sm:col-span-5">
+                      <label className="block text-[11px] text-stone-400 mb-1">
+                        Product / Size Name
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="e.g., Country Sourdough Demi (450g)"
+                        value={newSkuName}
+                        onChange={(e) => setNewSkuName(e.target.value)}
+                        className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="block text-[11px] text-stone-400 mb-1">
+                        Raw Unit Weight (g)
+                      </label>
+                      <DecimalInput
+                        min={1}
+                        placeholder="450"
+                        value={newSkuWeightG}
+                        onChange={setNewSkuWeightG}
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] text-stone-400 mb-1">
+                        Bake Loss (%)
+                      </label>
+                      <DecimalInput
+                        min={0}
+                        placeholder="12"
+                        value={newSkuBakeLossPct}
+                        onChange={setNewSkuBakeLossPct}
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <button
+                        type="submit"
+                        disabled={creatingSku}
+                        className="w-full py-1.5 px-3 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-bold text-stone-950 cursor-pointer"
+                      >
+                        {creatingSku ? 'Creating...' : 'Create SKU'}
+                      </button>
+                    </div>
                   </div>
-                  <label className="flex items-center gap-2 text-xs text-stone-300 pb-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={bilingualMode}
-                      onChange={(e) => setBilingualMode(e.target.checked)}
-                      className="accent-amber-500"
-                    />
-                    Bilingual EN / ES
-                  </label>
-                </>
+                </form>
               )}
-
-              <button
-                type="button"
-                onClick={() => setShowIngredientEditor((prev) => !prev)}
-                className="px-3 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-xs font-medium text-stone-200 transition cursor-pointer"
-              >
-                {showIngredientEditor
-                  ? 'Hide Ingredient Allergen Editor'
-                  : 'Edit Ingredient Allergens & Sub-Declarations'}
-              </button>
             </section>
 
             {/* Screen-only Collapsible Ingredient Allergen & Sub-Declaration Editor */}
