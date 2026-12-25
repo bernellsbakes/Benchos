@@ -38,6 +38,8 @@ type SavedFormulaSummary = {
   id: string;
   name_en: string;
   target_ddt_f: number | null;
+  default_unit_count: number | null;
+  default_unit_weight_g: number | null;
 };
 
 type NewIngredientRole = 'flour' | 'water' | 'levain' | 'inclusion';
@@ -194,7 +196,7 @@ export default function BenchOSHomePage() {
   const [newIngAmount, setNewIngAmount] = useState<number>(10);
 
   // Scaling & formula state
-  const [unitCount, setUnitCount] = useState<number>(40);
+  const [unitCount, setUnitCount] = useState<number>(1);
   const [unitWeightG, setUnitWeightG] = useState<number>(900);
   const [lines, setLines] = useState<MotherDoughLineRecord[]>(INITIAL_LINES);
   const [inputMode, setInputMode] = useState<FormulaInputMode>('pct');
@@ -223,6 +225,13 @@ export default function BenchOSHomePage() {
       setCheckedIds({});
       setInputMode('pct');
       setGramWeightsById({});
+
+      if (formula.default_unit_count && Number(formula.default_unit_count) > 0) {
+        setUnitCount(Number(formula.default_unit_count));
+      }
+      if (formula.default_unit_weight_g && Number(formula.default_unit_weight_g) > 0) {
+        setUnitWeightG(Number(formula.default_unit_weight_g));
+      }
 
       if (formula.target_ddt_f) {
         const ddtF = Number(formula.target_ddt_f);
@@ -301,7 +310,9 @@ export default function BenchOSHomePage() {
     async (autoSelectFirst = false) => {
       const { data: doughs } = await supabase
         .from('mother_doughs')
-        .select('id, name_en, target_ddt_f')
+        .select(
+          'id, name_en, target_ddt_f, default_unit_count, default_unit_weight_g'
+        )
         .order('updated_at', { ascending: false });
 
       const list = (doughs ?? []) as SavedFormulaSummary[];
@@ -366,6 +377,8 @@ export default function BenchOSHomePage() {
     setFormulaName('New Dough Formula');
     setIngredientsMap(DEFAULT_INGREDIENTS);
     setLines(INITIAL_LINES);
+    setUnitCount(1);
+    setUnitWeightG(900);
     setInputMode('pct');
     setGramWeightsById({});
     setCheckedIds({});
@@ -405,10 +418,17 @@ export default function BenchOSHomePage() {
       nextGrams[id] = ing.weightG;
     });
 
+    const totalImportedG = roundTo(
+      Object.values(nextGrams).reduce((sum, g) => sum + g, 0),
+      1
+    );
+
     setActiveFormulaId(null);
     setFormulaName(payload.name);
     setIngredientsMap(nextIngMap);
     setGramWeightsById(nextGrams);
+    setUnitCount(1);
+    if (totalImportedG > 0) setUnitWeightG(totalImportedG);
     setInputMode('grams');
     setLines(recalcPctsFromGrams(nextGrams, nextLines, nextIngMap));
     setCheckedIds({});
@@ -450,7 +470,14 @@ export default function BenchOSHomePage() {
 
     if (inputMode === 'grams') {
       const nextGrams = { ...gramWeightsById, [customId]: safeAmt };
+      const totalG = appendedLines.reduce(
+        (sum, l) => sum + Math.max(0, nextGrams[l.ingredientId] ?? 0),
+        0
+      );
       setGramWeightsById(nextGrams);
+      if (totalG > 0) {
+        setUnitWeightG(roundTo(totalG / Math.max(1, unitCount), 1));
+      }
       setLines(recalcPctsFromGrams(nextGrams, appendedLines, nextIngMap));
     } else {
       setLines(appendedLines);
@@ -467,7 +494,14 @@ export default function BenchOSHomePage() {
     if (inputMode === 'grams') {
       const nextGrams = { ...gramWeightsById };
       delete nextGrams[ingredientId];
+      const totalG = remaining.reduce(
+        (sum, l) => sum + Math.max(0, nextGrams[l.ingredientId] ?? 0),
+        0
+      );
       setGramWeightsById(nextGrams);
+      if (totalG > 0) {
+        setUnitWeightG(roundTo(totalG / Math.max(1, unitCount), 1));
+      }
       setLines(recalcPctsFromGrams(nextGrams, remaining, ingredientsMap));
     } else {
       setLines(remaining);
@@ -486,6 +520,15 @@ export default function BenchOSHomePage() {
       return next;
     });
   };
+
+  const gramsModeTotalG = useMemo(
+    () =>
+      lines.reduce(
+        (sum, l) => sum + Math.max(0, gramWeightsById[l.ingredientId] ?? 0),
+        0
+      ),
+    [lines, gramWeightsById]
+  );
 
   const handleSaveClick = async () => {
     if (!userEmail) {
@@ -540,9 +583,18 @@ export default function BenchOSHomePage() {
         }
       }
 
-      // 3. Create or update the mother_doughs row
+      // 3. Create or update the mother_doughs row (including batch count & unit weight)
       const targetDdtF =
         tempUnit === 'F' ? targetDdt : Math.round(((targetDdt * 9) / 5 + 32) * 10) / 10;
+
+      const effectiveUnitCount = Math.max(1, Math.round(unitCount));
+      const effectiveUnitWeightG =
+        inputMode === 'grams' && gramsModeTotalG > 0
+          ? roundTo(gramsModeTotalG / effectiveUnitCount, 1)
+          : Math.max(1, unitWeightG);
+
+      setUnitCount(effectiveUnitCount);
+      setUnitWeightG(effectiveUnitWeightG);
 
       let doughId = activeFormulaId;
 
@@ -552,6 +604,8 @@ export default function BenchOSHomePage() {
           .update({
             name_en: cleanName,
             target_ddt_f: targetDdtF,
+            default_unit_count: effectiveUnitCount,
+            default_unit_weight_g: effectiveUnitWeightG,
             updated_at: new Date().toISOString(),
           })
           .eq('id', doughId);
@@ -564,6 +618,8 @@ export default function BenchOSHomePage() {
             name_en: cleanName,
             dough_type: 'lean_bread',
             target_ddt_f: targetDdtF,
+            default_unit_count: effectiveUnitCount,
+            default_unit_weight_g: effectiveUnitWeightG,
             uses_levain: true,
             levain_hydration_pct: 100,
             levain_seed_pct: 20,
@@ -607,7 +663,7 @@ export default function BenchOSHomePage() {
       }
 
       await fetchSavedFormulas(false);
-      setSaveNotice(`Saved "${cleanName}" to your Supabase bakery!`);
+      setSaveNotice(`Saved "${cleanName}" (${effectiveUnitCount} × ${effectiveUnitWeightG}g)!`);
       setTimeout(() => setSaveNotice(null), 4000);
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : 'Failed to save formula');
@@ -641,15 +697,6 @@ export default function BenchOSHomePage() {
     await supabase.auth.signOut();
     setUserEmail(null);
   };
-
-  const gramsModeTotalG = useMemo(
-    () =>
-      lines.reduce(
-        (sum, l) => sum + Math.max(0, gramWeightsById[l.ingredientId] ?? 0),
-        0
-      ),
-    [lines, gramWeightsById]
-  );
 
   const targetBaseDoughG =
     inputMode === 'grams'
@@ -779,7 +826,14 @@ export default function BenchOSHomePage() {
   const updateGrams = (ingredientId: string, nextGramsVal: number) => {
     const safeVal = Number.isNaN(nextGramsVal) ? 0 : Math.max(0, nextGramsVal);
     const nextGrams = { ...gramWeightsById, [ingredientId]: safeVal };
+    const totalG = lines.reduce(
+      (sum, l) => sum + Math.max(0, nextGrams[l.ingredientId] ?? 0),
+      0
+    );
     setGramWeightsById(nextGrams);
+    if (totalG > 0) {
+      setUnitWeightG(roundTo(totalG / Math.max(1, unitCount), 1));
+    }
     setLines((prev) => recalcPctsFromGrams(nextGrams, prev, ingredientsMap));
   };
 
@@ -1020,7 +1074,7 @@ export default function BenchOSHomePage() {
                 <DecimalInput
                   integerOnly
                   min={1}
-                  placeholder="40"
+                  placeholder="1"
                   value={unitCount}
                   onChange={handleUnitCountChange}
                   ariaLabel="Loaves or Units"
