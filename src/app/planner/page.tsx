@@ -188,9 +188,10 @@ function DecimalInput({
         inputMode={integerOnly ? 'numeric' : 'decimal'}
         placeholder={placeholder}
         value={displayValue}
-        onFocus={() => {
+        onFocus={(e) => {
           setFocused(true);
           setDraft(value === 0 ? '' : String(value));
+          e.currentTarget.select();
         }}
         onBlur={() => {
           setFocused(false);
@@ -253,9 +254,10 @@ function OptionalIntInput({
       inputMode="numeric"
       placeholder={placeholder}
       value={displayValue}
-      onFocus={() => {
+      onFocus={(e) => {
         setFocused(true);
         setDraft(value === null ? '' : String(value));
+        e.currentTarget.select();
       }}
       onBlur={() => {
         setFocused(false);
@@ -300,6 +302,11 @@ export default function BakeDayPlannerPage() {
   const [savedBakeDays, setSavedBakeDays] = useState<SavedBakeDay[]>([]);
   const [hasMoreBakeDays, setHasMoreBakeDays] = useState<boolean>(false);
   const [loadingMoreDays, setLoadingMoreDays] = useState<boolean>(false);
+
+  // Track SKU unit raw weights edited inline
+  const [dirtySkuWeightIds, setDirtySkuWeightIds] = useState<
+    Record<string, boolean>
+  >({});
 
   // Active Bake Day state
   const [activeBakeDayId, setActiveBakeDayId] = useState<string | null>(null);
@@ -525,7 +532,7 @@ export default function BakeDayPlannerPage() {
           supabase
             .from('mother_doughs')
             .select(
-              'id, name_en, name_es, dough_type, target_ddt_f, uses_levain, levain_hydration_pct, levain_seed_pct, levain_scrape_buffer_pct, round_up_whole_patons, paton_dough_weight_g, paton_butter_weight_g, trim_scrap_pct'
+              'id, name_en, name_es, dough_type, target_ddt_f, default_unit_weight_g, uses_levain, levain_hydration_pct, levain_seed_pct, levain_scrape_buffer_pct, round_up_whole_patons, paton_dough_weight_g, paton_butter_weight_g, trim_scrap_pct'
             )
             .eq('bakery_id', activeBakeryId)
             .order('name_en', { ascending: true }),
@@ -603,6 +610,12 @@ export default function BakeDayPlannerPage() {
         );
 
         const doughs = doughRes.data ?? [];
+        const defaultWeightByDoughId = new Map<string, number>();
+        for (const d of doughs) {
+          const w = Number(d.default_unit_weight_g ?? 0);
+          if (w > 0) defaultWeightByDoughId.set(d.id, w);
+        }
+
         const linesByDough = new Map<string, MotherDoughLineRecord[]>();
 
         if (doughs.length > 0) {
@@ -707,7 +720,11 @@ export default function BakeDayPlannerPage() {
           motherDoughId: s.mother_dough_id,
           nameEn: s.name_en,
           nameEs: s.name_es ?? null,
-          unitRawWeightG: Number(s.unit_raw_weight_g ?? 900),
+          unitRawWeightG: Number(
+            s.unit_raw_weight_g ??
+              defaultWeightByDoughId.get(s.mother_dough_id) ??
+              900
+          ),
           bakeLossPct: Number(s.bake_loss_pct ?? 12),
           unitsPerPaton:
             s.units_per_paton != null ? Number(s.units_per_paton) : null,
@@ -725,7 +742,7 @@ export default function BakeDayPlannerPage() {
             motherDoughId: f.id,
             nameEn: f.nameEn,
             nameEs: f.nameEs ?? null,
-            unitRawWeightG: 900,
+            unitRawWeightG: defaultWeightByDoughId.get(f.id) ?? 900,
             bakeLossPct: 12,
             unitsPerPaton: null,
             isScrapSink: false,
@@ -1199,6 +1216,18 @@ export default function BakeDayPlannerPage() {
     setStatusMsg(null);
   };
 
+  const handleUpdateSkuWeight = (skuId: string, nextWeightG: number) => {
+    const cleanWeight = Math.max(1, roundTo(nextWeightG, 1));
+    setSkus((prev) =>
+      prev.map((s) =>
+        s.id === skuId ? { ...s, unitRawWeightG: cleanWeight } : s
+      )
+    );
+    setDirtySkuWeightIds((prev) => ({ ...prev, [skuId]: true }));
+    setHasUnsaved(true);
+    setStatusMsg(null);
+  };
+
   const handleSaveBakeDay = async () => {
     if (!bakeryId) return;
     setSaving(true);
@@ -1209,7 +1238,7 @@ export default function BakeDayPlannerPage() {
       const effectiveBakeDate =
         bakeDate || new Date().toISOString().slice(0, 10);
 
-      // 1. Ensure any planned draft SKU has a real row in `skus`
+      // 1. Ensure any planned draft SKU has a real row in `skus`, and persist edited weights
       const draftIdToRealId = new Map<string, string>();
       const nextSkus: PlannerSku[] = [];
 
@@ -1222,6 +1251,7 @@ export default function BakeDayPlannerPage() {
         const hasUnits =
           q.retailPar + q.wholesaleQty > 0 ||
           (q.actualYieldQty !== null && q.actualYieldQty > 0);
+        const cleanWeight = Math.max(1, roundTo(sku.unitRawWeightG, 1));
 
         if (sku.isDraft && hasUnits) {
           const { data: insertedSku, error: skuInsErr } = await supabase
@@ -1231,7 +1261,7 @@ export default function BakeDayPlannerPage() {
               mother_dough_id: sku.motherDoughId,
               name_en: sku.nameEn,
               name_es: sku.nameEs ?? null,
-              unit_raw_weight_g: sku.unitRawWeightG,
+              unit_raw_weight_g: cleanWeight,
               bake_loss_pct: sku.bakeLossPct,
               is_scrap_sink: false,
               oven_units_per_load: 1,
@@ -1248,9 +1278,34 @@ export default function BakeDayPlannerPage() {
           }
 
           draftIdToRealId.set(sku.id, insertedSku.id);
-          nextSkus.push({ ...sku, id: insertedSku.id, isDraft: false });
+          nextSkus.push({
+            ...sku,
+            id: insertedSku.id,
+            unitRawWeightG: cleanWeight,
+            isDraft: false,
+          });
         } else {
-          nextSkus.push(sku);
+          if (dirtySkuWeightIds[sku.id]) {
+            if (sku.isDraft) {
+              const { error: wtErr } = await supabase
+                .from('mother_doughs')
+                .update({
+                  default_unit_weight_g: cleanWeight,
+                  updated_at: new Date().toISOString(),
+                })
+                .eq('id', sku.motherDoughId)
+                .eq('bakery_id', bakeryId);
+              if (wtErr) throw new Error(wtErr.message);
+            } else {
+              const { error: wtErr } = await supabase
+                .from('skus')
+                .update({ unit_raw_weight_g: cleanWeight })
+                .eq('id', sku.id)
+                .eq('bakery_id', bakeryId);
+              if (wtErr) throw new Error(wtErr.message);
+            }
+          }
+          nextSkus.push({ ...sku, unitRawWeightG: cleanWeight });
         }
       }
 
@@ -1419,6 +1474,7 @@ export default function BakeDayPlannerPage() {
 
       setBakeDate(effectiveBakeDate);
       setSkus(nextSkus);
+      setDirtySkuWeightIds({});
       setQtyBySkuId(remappedQty);
       setActiveBakeDayId(savedDayId);
       setSavedBakeDays((prev) => {
@@ -1432,7 +1488,7 @@ export default function BakeDayPlannerPage() {
       setStatusMsg(
         `Bake Day (${effectiveBakeDate} · ${formatStatusLabel(
           bakeDayStatus
-        )}) saved! Live bowl checkboxes and actuals are synced.`
+        )}) saved! Live bowl checkboxes, product weights, and actuals are synced.`
       );
     } catch (err) {
       setError(
@@ -1825,6 +1881,7 @@ export default function BakeDayPlannerPage() {
                       <tr>
                         <th className="py-2 pr-3">SKU</th>
                         <th className="py-2 px-3">Mother Dough</th>
+                        <th className="py-2 px-2 w-28">Unit Wt</th>
                         <th className="py-2 px-2 w-24">Retail Par</th>
                         <th className="py-2 px-2 w-24">Wholesale</th>
                         <th className="py-2 px-2 text-right">Planned</th>
@@ -1864,6 +1921,16 @@ export default function BakeDayPlannerPage() {
                             </td>
                             <td className="py-2.5 px-3 text-xs text-stone-400">
                               {md?.nameEn ?? '—'}
+                            </td>
+                            <td className="py-2.5 px-2">
+                              <DecimalInput
+                                min={1}
+                                suffix="g"
+                                value={sku.unitRawWeightG}
+                                onChange={(v) =>
+                                  handleUpdateSkuWeight(sku.id, v)
+                                }
+                              />
                             </td>
                             <td className="py-2.5 px-2">
                               <DecimalInput

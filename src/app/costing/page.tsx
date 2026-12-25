@@ -253,9 +253,10 @@ function DecimalInput({
         inputMode={integerOnly ? 'numeric' : 'decimal'}
         placeholder={placeholder}
         value={displayValue}
-        onFocus={() => {
+        onFocus={(e) => {
           setFocused(true);
           setDraft(value === 0 ? '' : String(value));
+          e.currentTarget.select();
         }}
         onBlur={() => {
           setFocused(false);
@@ -388,7 +389,7 @@ export default function CostingPage() {
           supabase
             .from('mother_doughs')
             .select(
-              'id, name_en, dough_type, target_ddt_f, uses_levain, levain_hydration_pct, levain_seed_pct, levain_scrape_buffer_pct, round_up_whole_patons, paton_dough_weight_g, paton_butter_weight_g, trim_scrap_pct'
+              'id, name_en, dough_type, target_ddt_f, default_unit_weight_g, uses_levain, levain_hydration_pct, levain_seed_pct, levain_scrape_buffer_pct, round_up_whole_patons, paton_dough_weight_g, paton_butter_weight_g, trim_scrap_pct'
             )
             .eq('bakery_id', activeBakeryId)
             .order('name_en', { ascending: true }),
@@ -497,6 +498,12 @@ export default function CostingPage() {
         );
 
         const doughs = doughRes.data ?? [];
+        const defaultWeightByDoughId = new Map<string, number>();
+        for (const d of doughs) {
+          const w = Number(d.default_unit_weight_g ?? 0);
+          if (w > 0) defaultWeightByDoughId.set(d.id, w);
+        }
+
         const linesByDough = new Map<string, MotherDoughLineRecord[]>();
 
         if (doughs.length > 0) {
@@ -658,8 +665,12 @@ export default function CostingPage() {
           });
           const fin = finBySkuId.get(s.id);
           const vol = storedVolumes[s.id];
+          const rawWt = Number(s.unit_raw_weight_g ?? 0);
           nextSkuDrafts[s.id] = {
-            unitRawWeightG: Number(s.unit_raw_weight_g ?? 900),
+            unitRawWeightG:
+              rawWt > 0
+                ? rawWt
+                : defaultWeightByDoughId.get(s.mother_dough_id) ?? 900,
             bakeLossPct: Number(s.bake_loss_pct ?? 0),
             retailPrice: Number(fin?.retail_price ?? 0),
             wholesalePrice: Number(fin?.wholesale_price ?? 0),
@@ -692,6 +703,7 @@ export default function CostingPage() {
           const vol = storedVolumes[draftId];
           nextSkuDrafts[draftId] = {
             ...DEFAULT_SKU_DRAFT,
+            unitRawWeightG: defaultWeightByDoughId.get(f.id) ?? 900,
             plannedRetailUnits: vol?.plannedRetailUnits ?? 0,
             plannedWholesaleUnits: vol?.plannedWholesaleUnits ?? 0,
           };
@@ -1154,7 +1166,6 @@ export default function CostingPage() {
           .upsert(costRows, { onConflict: 'bakery_id,ingredient_id' });
 
         if (bulkCostErr) {
-          // Safe fallback if unique constraint differs: insert missing, update existing in chunks
           const { data: existingCostRows, error: costCheckErr } = await supabase
             .from('ingredient_costs')
             .select('ingredient_id')
@@ -1230,7 +1241,6 @@ export default function CostingPage() {
           throw new Error(skuInsErr?.message || 'Failed to create new SKUs.');
         }
 
-        // Match inserted SKUs back to draft IDs by index order
         draftSkusToInsert.forEach((draftItem, idx) => {
           const created = insertedSkus[idx];
           if (created?.id) {
@@ -1316,7 +1326,6 @@ export default function CostingPage() {
           .upsert(finRowsToUpsert, { onConflict: 'sku_id' });
 
         if (bulkFinErr) {
-          // Safe fallback if unique constraint differs
           const targetSkuIds = finRowsToUpsert.map((r) => r.sku_id);
           const { data: existingFinRows, error: finCheckErr } = await supabase
             .from('sku_financials')
