@@ -10,12 +10,14 @@ import {
   Flame,
   FolderOpen,
   Moon,
+  Play,
   Plus,
   Printer,
   Scale,
   Snowflake,
   Sparkles,
   Sun,
+  Timer,
   Trash2,
 } from 'lucide-react';
 import {
@@ -33,6 +35,11 @@ import { createClient } from '@/lib/supabase/client';
 import RecipeImportModal, {
   ImportedRecipePayload,
 } from '@/components/RecipeImportModal';
+import {
+  DOUGH_TIMER_PRESETS,
+  DoughProcessStep,
+  useDoughTimers,
+} from '@/components/DoughTimerProvider';
 
 type SavedFormulaSummary = {
   id: string;
@@ -40,6 +47,7 @@ type SavedFormulaSummary = {
   target_ddt_f: number | null;
   default_unit_count: number | null;
   default_unit_weight_g: number | null;
+  process_steps: DoughProcessStep[] | null;
 };
 
 type NewIngredientRole = 'flour' | 'water' | 'levain' | 'inclusion';
@@ -101,6 +109,47 @@ const INITIAL_LINES: MotherDoughLineRecord[] = [
 function roundTo(val: number, decimals = 2): number {
   const factor = Math.pow(10, decimals);
   return Math.round(val * factor) / factor;
+}
+
+function makeStepId(): string {
+  return `step_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function formatTotalMins(totalMins: number): string {
+  const safe = Math.max(0, Math.round(totalMins));
+  const h = Math.floor(safe / 60);
+  const m = safe % 60;
+  if (h === 0) return `${m}m`;
+  if (m === 0) return `${h}h`;
+  return `${h}h ${m}m`;
+}
+
+function sanitizeProcessSteps(raw: unknown): DoughProcessStep[] {
+  if (!Array.isArray(raw)) return [];
+  const steps: DoughProcessStep[] = [];
+
+  for (let idx = 0; idx < raw.length; idx++) {
+    const item = raw[idx];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const name = typeof obj.name === 'string' ? obj.name : '';
+    if (!name.trim()) continue;
+    const durationMins = Number(obj.durationMins ?? 0);
+    const note = typeof obj.note === 'string' ? obj.note : '';
+    const id =
+      typeof obj.id === 'string' && obj.id ? obj.id : `step_${idx}_${Date.now()}`;
+
+    steps.push({
+      id,
+      name,
+      durationMins: Number.isFinite(durationMins)
+        ? Math.max(1, durationMins)
+        : 15,
+      note,
+    });
+  }
+
+  return steps;
 }
 
 function DecimalInput({
@@ -177,6 +226,8 @@ function DecimalInput({
 
 export default function FormulaBenchPage() {
   const supabase = useMemo(() => createClient(), []);
+  const { startTimer } = useDoughTimers();
+
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
@@ -202,6 +253,13 @@ export default function FormulaBenchPage() {
   const [inputMode, setInputMode] = useState<FormulaInputMode>('pct');
   const [gramWeightsById, setGramWeightsById] = useState<Record<string, number>>({});
 
+  // Dough Process Timer Stages state
+  const [processSteps, setProcessSteps] = useState<DoughProcessStep[]>([]);
+  const [showAddStep, setShowAddStep] = useState<boolean>(false);
+  const [newStepName, setNewStepName] = useState<string>('');
+  const [newStepMins, setNewStepMins] = useState<number>(30);
+  const [newStepNote, setNewStepNote] = useState<string>('');
+
   // DDT state
   const [tempUnit, setTempUnit] = useState<TempUnit>('F');
   const [targetDdt, setTargetDdt] = useState<number>(78);
@@ -217,7 +275,7 @@ export default function FormulaBenchPage() {
   const [showImportModal, setShowImportModal] = useState<boolean>(false);
   const [checkedIds, setCheckedIds] = useState<Record<string, boolean>>({});
 
-  // Load a specific formula's lines from Supabase
+  // Load a specific formula's lines & timer stages from Supabase
   const loadFormulaById = useCallback(
     async (formula: SavedFormulaSummary) => {
       setActiveFormulaId(formula.id);
@@ -225,6 +283,7 @@ export default function FormulaBenchPage() {
       setCheckedIds({});
       setInputMode('pct');
       setGramWeightsById({});
+      setProcessSteps(sanitizeProcessSteps(formula.process_steps));
 
       if (formula.default_unit_count && Number(formula.default_unit_count) > 0) {
         setUnitCount(Number(formula.default_unit_count));
@@ -311,7 +370,7 @@ export default function FormulaBenchPage() {
       const { data: doughs } = await supabase
         .from('mother_doughs')
         .select(
-          'id, name_en, target_ddt_f, default_unit_count, default_unit_weight_g'
+          'id, name_en, target_ddt_f, default_unit_count, default_unit_weight_g, process_steps'
         )
         .order('updated_at', { ascending: false });
 
@@ -379,6 +438,7 @@ export default function FormulaBenchPage() {
     setLines(INITIAL_LINES);
     setUnitCount(1);
     setUnitWeightG(900);
+    setProcessSteps([]);
     setInputMode('pct');
     setGramWeightsById({});
     setCheckedIds({});
@@ -429,6 +489,7 @@ export default function FormulaBenchPage() {
     setGramWeightsById(nextGrams);
     setUnitCount(1);
     if (totalImportedG > 0) setUnitWeightG(totalImportedG);
+    setProcessSteps([]);
     setInputMode('grams');
     setLines(recalcPctsFromGrams(nextGrams, nextLines, nextIngMap));
     setCheckedIds({});
@@ -521,6 +582,75 @@ export default function FormulaBenchPage() {
     });
   };
 
+  // Process Timer Stage Handlers
+  const handleLoadTimerPreset = (key: keyof typeof DOUGH_TIMER_PRESETS) => {
+    if (
+      processSteps.length > 0 &&
+      !window.confirm('Replace current process stages with this preset?')
+    ) {
+      return;
+    }
+    const preset = DOUGH_TIMER_PRESETS[key];
+    setProcessSteps(
+      preset.steps.map((s) => ({
+        id: makeStepId(),
+        name: s.name,
+        durationMins: s.durationMins,
+        note: s.note ?? '',
+      }))
+    );
+  };
+
+  const handleAddProcessStep = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = newStepName.trim();
+    if (!cleanName) return;
+    setProcessSteps((prev) => [
+      ...prev,
+      {
+        id: makeStepId(),
+        name: cleanName,
+        durationMins: Math.max(1, Math.round(newStepMins || 15)),
+        note: newStepNote.trim(),
+      },
+    ]);
+    setNewStepName('');
+    setNewStepMins(30);
+    setNewStepNote('');
+    setShowAddStep(false);
+  };
+
+  const handleUpdateStep = (
+    stepId: string,
+    patch: Partial<DoughProcessStep>
+  ) => {
+    setProcessSteps((prev) =>
+      prev.map((s) => (s.id === stepId ? { ...s, ...patch } : s))
+    );
+  };
+
+  const handleMoveStep = (stepId: string, direction: 'up' | 'down') => {
+    setProcessSteps((prev) => {
+      const idx = prev.findIndex((s) => s.id === stepId);
+      if (idx === -1) return prev;
+      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(idx, 1);
+      next.splice(targetIdx, 0, moved);
+      return next;
+    });
+  };
+
+  const handleRemoveStep = (stepId: string) => {
+    setProcessSteps((prev) => prev.filter((s) => s.id !== stepId));
+  };
+
+  const totalProcessMins = useMemo(
+    () => processSteps.reduce((sum, s) => sum + Math.max(0, s.durationMins), 0),
+    [processSteps]
+  );
+
   const gramsModeTotalG = useMemo(
     () =>
       lines.reduce(
@@ -590,8 +720,18 @@ export default function FormulaBenchPage() {
           ? roundTo(gramsModeTotalG / effectiveUnitCount, 1)
           : Math.max(1, unitWeightG);
 
+      const cleanedSteps: DoughProcessStep[] = processSteps
+        .filter((s) => s.name.trim() !== '')
+        .map((s) => ({
+          id: s.id,
+          name: s.name.trim(),
+          durationMins: Math.max(1, Math.round(s.durationMins)),
+          note: s.note?.trim() ?? '',
+        }));
+
       setUnitCount(effectiveUnitCount);
       setUnitWeightG(effectiveUnitWeightG);
+      setProcessSteps(cleanedSteps);
 
       let doughId = activeFormulaId;
 
@@ -603,6 +743,7 @@ export default function FormulaBenchPage() {
             target_ddt_f: targetDdtF,
             default_unit_count: effectiveUnitCount,
             default_unit_weight_g: effectiveUnitWeightG,
+            process_steps: cleanedSteps,
             updated_at: new Date().toISOString(),
           })
           .eq('id', doughId);
@@ -617,6 +758,7 @@ export default function FormulaBenchPage() {
             target_ddt_f: targetDdtF,
             default_unit_count: effectiveUnitCount,
             default_unit_weight_g: effectiveUnitWeightG,
+            process_steps: cleanedSteps,
             uses_levain: true,
             levain_hydration_pct: 100,
             levain_seed_pct: 20,
@@ -871,7 +1013,7 @@ export default function FormulaBenchPage() {
   const mutedText = benchMode ? 'text-zinc-400' : 'text-stone-500';
 
   return (
-    <div className={`min-h-screen overflow-x-hidden transition-colors ${bgMain}`}>
+    <div className={`min-h-screen overflow-x-hidden pb-28 transition-colors ${bgMain}`}>
       {/* Top Bar */}
       <header
         className={`sticky top-0 z-20 border-b backdrop-blur ${
@@ -1107,7 +1249,7 @@ export default function FormulaBenchPage() {
             </div>
           </div>
 
-          {/* Formula Table (Mobile-Responsive Tap-to-Check + Custom Ingredients + Reorder + Grams Mode + Import) */}
+          {/* Formula Table */}
           <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
             <div className="mb-3 space-y-3">
               <div>
@@ -1119,7 +1261,6 @@ export default function FormulaBenchPage() {
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {/* Baker's % vs Grams (g) Toggle */}
                 <div
                   className={`flex rounded-lg border p-0.5 text-xs font-semibold ${
                     benchMode ? 'border-zinc-700 bg-zinc-900' : 'border-stone-200 bg-stone-100'
@@ -1179,7 +1320,6 @@ export default function FormulaBenchPage() {
               </div>
             </div>
 
-            {/* Inline Custom Ingredient Form */}
             {showAddIngredient && (
               <form
                 onSubmit={handleAddCustomIngredient}
@@ -1242,7 +1382,6 @@ export default function FormulaBenchPage() {
                       benchMode ? 'py-3.5 hover:bg-zinc-800/60' : 'py-3 hover:bg-stone-50'
                     } ${isChecked ? 'opacity-45 line-through' : ''}`}
                   >
-                    {/* Top row on mobile / Left on desktop: Check + Ingredient Name */}
                     <div className="flex min-w-0 items-center gap-2.5 sm:flex-1 sm:gap-3">
                       {isChecked ? (
                         <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-500 sm:h-6 sm:w-6" />
@@ -1267,12 +1406,10 @@ export default function FormulaBenchPage() {
                       </div>
                     </div>
 
-                    {/* Bottom row on mobile / Right on desktop: Reorder + Input + Weight + Delete */}
                     <div
                       className="flex items-center justify-between gap-2 pl-7 sm:shrink-0 sm:justify-end sm:gap-2.5 sm:pl-0"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      {/* Reorder Up / Down */}
                       <div className="flex items-center gap-0.5">
                         <button
                           type="button"
@@ -1391,8 +1528,9 @@ export default function FormulaBenchPage() {
           )}
         </section>
 
-        {/* RIGHT COLUMN: DDT & Smart Ice-Water Splitter (5 cols) */}
+        {/* RIGHT COLUMN: DDT & Dough Process Timers (5 cols) */}
         <section className="min-w-0 space-y-5 sm:space-y-6 lg:col-span-5">
+          {/* DDT Card */}
           <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -1487,6 +1625,206 @@ export default function FormulaBenchPage() {
                 <Droplets className="h-4 w-4 shrink-0" />
                 No ice needed — temper {Math.round(totalWaterWeightG).toLocaleString()} g of tap
                 water to {ddt.requiredWaterTemp}°{tempUnit}.
+              </div>
+            )}
+          </div>
+
+          {/* Dough Process & Multi-Stage Timer Card */}
+          <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Timer className="h-5 w-5 text-amber-500" />
+                <div>
+                  <h2 className="text-base font-bold">Dough Process &amp; Timers</h2>
+                  <p className={`text-xs ${mutedText}`}>
+                    {processSteps.length > 0
+                      ? `${processSteps.length} stages · Total ${formatTotalMins(totalProcessMins)}`
+                      : 'Custom mix, autolyse, fold, bulk & bake timers'}
+                  </p>
+                </div>
+              </div>
+
+              {processSteps.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    startTimer({
+                      formulaId: activeFormulaId,
+                      formulaName,
+                      steps: processSteps,
+                    })
+                  }
+                  className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-stone-950 shadow-sm hover:bg-amber-400 cursor-pointer"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Start Timer
+                </button>
+              )}
+            </div>
+
+            {/* Quick Presets + Add Stage */}
+            <div className="mb-3 flex flex-wrap items-center gap-1.5">
+              {(
+                Object.keys(DOUGH_TIMER_PRESETS) as Array<
+                  keyof typeof DOUGH_TIMER_PRESETS
+                >
+              ).map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => handleLoadTimerPreset(key)}
+                  className={`rounded-md border px-2 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                    benchMode
+                      ? 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-amber-500/60'
+                      : 'border-stone-200 bg-stone-100 text-stone-700 hover:bg-stone-200'
+                  }`}
+                >
+                  + {DOUGH_TIMER_PRESETS[key].label}
+                </button>
+              ))}
+
+              <button
+                type="button"
+                onClick={() => setShowAddStep((s) => !s)}
+                className="flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-500 hover:bg-amber-500/20 cursor-pointer"
+              >
+                <Plus className="h-3 w-3" />
+                Add Stage
+              </button>
+            </div>
+
+            {/* Inline Add Stage Form */}
+            {showAddStep && (
+              <form
+                onSubmit={handleAddProcessStep}
+                className={`mb-3 space-y-2 rounded-xl border p-3 ${
+                  benchMode ? 'border-zinc-700 bg-zinc-900/70' : 'border-stone-200 bg-stone-50'
+                }`}
+              >
+                <div className="grid grid-cols-12 gap-2">
+                  <input
+                    type="text"
+                    required
+                    placeholder="Stage (e.g., Autolyse, Fold 1, Steam Bake)"
+                    value={newStepName}
+                    onChange={(e) => setNewStepName(e.target.value)}
+                    className={`col-span-8 rounded-lg border px-2.5 py-1.5 text-xs font-semibold outline-none ${inputCls}`}
+                  />
+                  <div className="col-span-4 flex items-center gap-1">
+                    <DecimalInput
+                      integerOnly
+                      min={1}
+                      value={newStepMins}
+                      onChange={setNewStepMins}
+                      ariaLabel="Stage minutes"
+                      className={`w-full rounded-lg border px-2 py-1.5 text-right font-mono text-xs font-bold outline-none ${inputCls}`}
+                    />
+                    <span className={`text-xs font-semibold ${mutedText}`}>m</span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="Optional note (e.g., 78°F target, 500°F steam)"
+                    value={newStepNote}
+                    onChange={(e) => setNewStepNote(e.target.value)}
+                    className={`flex-1 rounded-lg border px-2.5 py-1.5 text-xs outline-none ${inputCls}`}
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-stone-950 hover:bg-amber-400 cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Stage List */}
+            {processSteps.length === 0 ? (
+              <p
+                className={`rounded-xl border border-dashed p-3.5 text-xs ${
+                  benchMode ? 'border-zinc-800 text-zinc-400' : 'border-stone-300 text-stone-500'
+                }`}
+              >
+                Pick a preset above or click <strong>+ Add Stage</strong> to build custom autolyse, mix, fold, proof, and bake timers for <strong>{formulaName}</strong>. Click <strong>Save Formula</strong> to keep them permanently.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {processSteps.map((step, idx) => (
+                  <div
+                    key={step.id}
+                    className={`rounded-xl border p-2.5 ${
+                      benchMode ? 'border-zinc-800 bg-zinc-900/60' : 'border-stone-200 bg-stone-50'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <div className="flex flex-col">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => handleMoveStep(step.id, 'up')}
+                          aria-label={`Move ${step.name} up`}
+                          className={`rounded p-0.5 hover:text-amber-500 disabled:opacity-25 ${mutedText}`}
+                        >
+                          <ArrowUp className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === processSteps.length - 1}
+                          onClick={() => handleMoveStep(step.id, 'down')}
+                          aria-label={`Move ${step.name} down`}
+                          className={`rounded p-0.5 hover:text-amber-500 disabled:opacity-25 ${mutedText}`}
+                        >
+                          <ArrowDown className="h-3 w-3" />
+                        </button>
+                      </div>
+
+                      <input
+                        type="text"
+                        value={step.name}
+                        onChange={(e) =>
+                          handleUpdateStep(step.id, { name: e.target.value })
+                        }
+                        aria-label="Stage name"
+                        className={`min-w-0 flex-1 rounded-md border px-2 py-1 text-xs font-bold outline-none ${inputCls}`}
+                      />
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <DecimalInput
+                          integerOnly
+                          min={1}
+                          value={step.durationMins}
+                          onChange={(val) =>
+                            handleUpdateStep(step.id, { durationMins: Math.max(1, val) })
+                          }
+                          ariaLabel={`${step.name} duration in minutes`}
+                          className={`w-14 rounded-md border px-1.5 py-1 text-right font-mono text-xs font-bold outline-none ${inputCls}`}
+                        />
+                        <span className={`text-[11px] font-semibold ${mutedText}`}>m</span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveStep(step.id)}
+                        title="Remove stage"
+                        className={`rounded p-1 hover:bg-red-500/15 hover:text-red-500 ${mutedText}`}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <input
+                      type="text"
+                      value={step.note ?? ''}
+                      onChange={(e) =>
+                        handleUpdateStep(step.id, { note: e.target.value })
+                      }
+                      placeholder="Add temp / fold / oven note..."
+                      className={`mt-1.5 w-full rounded-md border px-2 py-1 text-[11px] outline-none ${inputCls}`}
+                    />
+                  </div>
+                ))}
               </div>
             )}
           </div>
