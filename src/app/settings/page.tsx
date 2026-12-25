@@ -3,11 +3,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 
-type ActiveTab = 'profile' | 'pin' | 'team';
+type ActiveTab = 'profile' | 'pin' | 'team' | 'billing';
 type AppLang = 'en' | 'es';
 type TempUnit = 'F' | 'C';
 type UnitSystem = 'metric' | 'imperial' | 'dual';
 type MemberRole = 'owner' | 'manager' | 'bench_kiosk';
+type PlanKey = 'cottage' | 'retail' | 'wholesale';
 
 interface BakeryProfile {
   id: string;
@@ -20,6 +21,8 @@ interface BakeryProfile {
   defaultUnitSystem: UnitSystem;
   subscriptionTier: string;
   subscriptionStatus: string;
+  stripeCustomerId: string | null;
+  currentPeriodEnd: string | null;
 }
 
 interface TeamMember {
@@ -38,6 +41,53 @@ interface BakeryInvite {
   expiresAt: string;
   usedAt: string | null;
 }
+
+const PLAN_OPTIONS: {
+  key: PlanKey;
+  name: string;
+  price: string;
+  tagline: string;
+  features: string[];
+  popular?: boolean;
+}[] = [
+  {
+    key: 'cottage',
+    name: 'Cottage',
+    price: '$19',
+    tagline: 'For home & cottage-law bakers',
+    features: [
+      'Unlimited formulas & baker’s % scaling',
+      'Custom dough process stages & timers',
+      'FDA nutrition & cottage food labels',
+      'Recipe costing & margin calculator',
+    ],
+  },
+  {
+    key: 'retail',
+    name: 'Retail',
+    price: '$49',
+    tagline: 'For brick-and-mortar retail bakeries',
+    popular: true,
+    features: [
+      'Everything in Cottage',
+      'Production planner & live bowl sync',
+      'Manager PIN lock & team roles',
+      'Bench kiosk invites & EN/ES support',
+    ],
+  },
+  {
+    key: 'wholesale',
+    name: 'Wholesale',
+    price: '$99',
+    tagline: 'For multi-station & wholesale shops',
+    features: [
+      'Everything in Retail',
+      'Large SKU catalog & sub-recipe search',
+      'Unlimited team & bench kiosk seats',
+      'Priority onboarding & support',
+    ],
+  },
+];
 
 function normalizeLang(val: string | null | undefined): AppLang {
   return val === 'es' ? 'es' : 'en';
@@ -68,11 +118,15 @@ function generateInviteCode(): string {
   return `BKR-${suffix}`;
 }
 
-function formatShortDate(iso: string): string {
+function formatShortDate(iso: string | null | undefined): string {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  return d.toLocaleDateString([], {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
 }
 
 async function hashPin(pin: string, bakeryId: string): Promise<string> {
@@ -105,11 +159,31 @@ export default function SettingsPage() {
   const [inviteLabel, setInviteLabel] = useState<string>('');
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
+  // Billing action state
+  const [billingLoadingPlan, setBillingLoadingPlan] = useState<string | null>(
+    null
+  );
+
   // UI state
   const [loading, setLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Read ?billing=success | ?billing=canceled after Stripe redirect
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const billingParam = params.get('billing');
+    if (billingParam === 'success') {
+      setActiveTab('billing');
+      setStatusMsg(
+        'Subscription updated! Your BenchOS plan is now active.'
+      );
+    } else if (billingParam === 'canceled') {
+      setActiveTab('billing');
+      setError('Checkout was canceled. No charges were made.');
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -142,7 +216,7 @@ export default function SettingsPage() {
           supabase
             .from('bakeries')
             .select(
-              'id, name, business_address, show_cottage_disclaimer, cottage_food_disclaimer, default_language, default_temp_unit, default_unit_system, subscription_tier, subscription_status'
+              'id, name, business_address, show_cottage_disclaimer, cottage_food_disclaimer, default_language, default_temp_unit, default_unit_system, subscription_tier, subscription_status, stripe_customer_id, current_period_end'
             )
             .eq('id', activeBakeryId)
             .single(),
@@ -188,7 +262,9 @@ export default function SettingsPage() {
               bakeryRes.data.default_unit_system
             ),
             subscriptionTier: bakeryRes.data.subscription_tier ?? 'free',
-            subscriptionStatus: bakeryRes.data.subscription_status ?? 'active',
+            subscriptionStatus: bakeryRes.data.subscription_status ?? 'inactive',
+            stripeCustomerId: bakeryRes.data.stripe_customer_id ?? null,
+            currentPeriodEnd: bakeryRes.data.current_period_end ?? null,
           });
         }
 
@@ -414,7 +490,9 @@ export default function SettingsPage() {
 
       setInvites((prev) => [created, ...prev]);
       setInviteLabel('');
-      setStatusMsg(`Invite ${created.code} created! Copy the link below to share.`);
+      setStatusMsg(
+        `Invite ${created.code} created! Copy the link below to share.`
+      );
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Failed to create invite.'
@@ -456,6 +534,56 @@ export default function SettingsPage() {
     setStatusMsg('Invite revoked.');
   };
 
+  const handleStartCheckout = async (plan: PlanKey) => {
+    setBillingLoadingPlan(plan);
+    setError(null);
+    setStatusMsg(null);
+
+    try {
+      const res = await fetch('/api/stripe/checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plan }),
+      });
+      const data = (await res.json()) as { url?: string; error?: string };
+      if (!res.ok || !data.url) {
+        throw new Error(data.error || 'Could not start Stripe Checkout.');
+      }
+      window.location.href = data.url;
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to start checkout.'
+      );
+      setBillingLoadingPlan(null);
+    }
+  };
+
+  const handleOpenBillingPortal = async () => {
+    setBillingLoadingPlan('portal');
+    setError(null);
+    setStatusMsg(null);
+
+    try {
+      const res = await fetch('/api/stripe/portal', { method: 'POST' });
+      const data = (await res.json()) as { url?: string; error?: string };
+      if (!res.ok || !data.url) {
+        throw new Error(data.error || 'Could not open billing portal.');
+      }
+      window.location.href = data.url;
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to open billing portal.'
+      );
+      setBillingLoadingPlan(null);
+    }
+  };
+
+  const isActivePaidPlan =
+    profile &&
+    profile.subscriptionTier !== 'free' &&
+    (profile.subscriptionStatus === 'active' ||
+      profile.subscriptionStatus === 'trialing');
+
   return (
     <main className="min-h-screen bg-stone-950 text-stone-100 p-4 md:p-8">
       <div className="max-w-5xl mx-auto space-y-6">
@@ -466,7 +594,7 @@ export default function SettingsPage() {
               BenchOS · Bakery Settings
             </h1>
             <p className="text-sm text-stone-400">
-              Manage bakery identity, label defaults, Manager PIN security, and bench team invites.
+              Manage bakery identity, label defaults, Manager PIN security, team invites, and billing.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -514,6 +642,21 @@ export default function SettingsPage() {
               }`}
             >
               Team &amp; Invites ({members.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('billing');
+                setStatusMsg(null);
+                setError(null);
+              }}
+              className={`px-3.5 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
+                activeTab === 'billing'
+                  ? 'bg-amber-500 text-stone-950'
+                  : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
+              }`}
+            >
+              Billing &amp; Plan
             </button>
           </div>
         </header>
@@ -775,6 +918,128 @@ export default function SettingsPage() {
               </button>
             </div>
           </section>
+        ) : activeTab === 'billing' && profile ? (
+          /* TAB 4: BILLING & SUBSCRIPTION */
+          <div className="space-y-6">
+            <section className="bg-stone-900 border border-stone-800 rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="text-xs uppercase tracking-wider text-stone-400 font-semibold">
+                  Current Plan
+                </div>
+                <div className="mt-1 flex items-center gap-2.5">
+                  <span className="text-2xl font-bold uppercase text-amber-400">
+                    {profile.subscriptionTier}
+                  </span>
+                  <span
+                    className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border ${
+                      isActivePaidPlan
+                        ? 'bg-emerald-950/70 border-emerald-700 text-emerald-300'
+                        : 'bg-stone-950 border-stone-700 text-stone-400'
+                    }`}
+                  >
+                    {profile.subscriptionStatus}
+                  </span>
+                </div>
+                {profile.currentPeriodEnd && isActivePaidPlan && (
+                  <p className="mt-1 text-xs text-stone-400">
+                    Renews on {formatShortDate(profile.currentPeriodEnd)}
+                  </p>
+                )}
+              </div>
+
+              {profile.stripeCustomerId && (
+                <button
+                  type="button"
+                  onClick={handleOpenBillingPortal}
+                  disabled={billingLoadingPlan !== null}
+                  className="px-4 py-2.5 rounded-lg bg-stone-800 hover:bg-stone-700 border border-stone-700 disabled:opacity-50 text-sm font-semibold text-stone-100 cursor-pointer"
+                >
+                  {billingLoadingPlan === 'portal'
+                    ? 'Opening Portal...'
+                    : 'Manage Billing & Invoices'}
+                </button>
+              )}
+            </section>
+
+            <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {PLAN_OPTIONS.map((plan) => {
+                const isCurrent =
+                  profile.subscriptionTier === plan.key && isActivePaidPlan;
+                const isBusy = billingLoadingPlan === plan.key;
+
+                return (
+                  <div
+                    key={plan.key}
+                    className={`rounded-xl border p-6 flex flex-col justify-between bg-stone-900 ${
+                      isCurrent
+                        ? 'border-emerald-500/70'
+                        : plan.popular
+                        ? 'border-amber-500/70'
+                        : 'border-stone-800'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-lg font-bold text-stone-100">
+                          {plan.name}
+                        </h3>
+                        {isCurrent ? (
+                          <span className="text-[11px] font-bold uppercase px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700">
+                            Current
+                          </span>
+                        ) : plan.popular ? (
+                          <span className="text-[11px] font-bold uppercase px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                            Popular
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <p className="mt-1 text-xs text-stone-400">
+                        {plan.tagline}
+                      </p>
+
+                      <div className="mt-4 flex items-baseline gap-1">
+                        <span className="text-3xl font-extrabold text-stone-100">
+                          {plan.price}
+                        </span>
+                        <span className="text-xs text-stone-400">/ month</span>
+                      </div>
+
+                      <ul className="mt-5 space-y-2 text-xs text-stone-300">
+                        {plan.features.map((feat) => (
+                          <li key={feat} className="flex items-start gap-2">
+                            <span className="text-amber-400 font-bold">✓</span>
+                            <span>{feat}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={isCurrent || billingLoadingPlan !== null}
+                      onClick={() => handleStartCheckout(plan.key)}
+                      className={`mt-6 w-full py-2.5 px-4 rounded-lg text-sm font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        isCurrent
+                          ? 'bg-stone-800 text-stone-400 cursor-default'
+                          : plan.popular
+                          ? 'bg-amber-500 hover:bg-amber-400 text-stone-950'
+                          : 'bg-stone-800 hover:bg-stone-700 text-stone-100 border border-stone-700'
+                      }`}
+                    >
+                      {isCurrent
+                        ? 'Active Plan'
+                        : isBusy
+                        ? 'Redirecting to Stripe...'
+                        : isActivePaidPlan
+                        ? `Switch to ${plan.name}`
+                        : `Upgrade to ${plan.name}`}
+                    </button>
+                  </div>
+                );
+              })}
+            </section>
+          </div>
         ) : (
           /* TAB 3: TEAM MEMBERS & INVITES */
           <div className="space-y-6">
