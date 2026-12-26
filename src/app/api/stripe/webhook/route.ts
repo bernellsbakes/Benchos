@@ -1,23 +1,36 @@
 import { NextResponse } from 'next/server';
+import { createClient } from '@supabase/supabase-js';
 import Stripe from 'stripe';
-import { createClient as createAdminClient } from '@supabase/supabase-js';
 import { getStripe, getTierForPriceId } from '@/lib/stripe';
 
+export const runtime = 'nodejs';
+
 function getAdminClient() {
-  return createAdminClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!
-  );
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  if (!url || !serviceRoleKey) {
+    throw new Error(
+      'Missing NEXT_PUBLIC_SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY.'
+    );
+  }
+
+  return createClient(url, serviceRoleKey, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
+  });
 }
 
 function extractPeriodEndIso(sub: Stripe.Subscription): string | null {
-  const topLevel = (sub as unknown as { current_period_end?: number })
+  const itemPeriodEnd = sub.items.data[0]?.current_period_end;
+  const rootPeriodEnd = (sub as unknown as { current_period_end?: number })
     .current_period_end;
-  const itemLevel = (
-    sub.items.data[0] as unknown as { current_period_end?: number } | undefined
-  )?.current_period_end;
-  const unix = topLevel ?? itemLevel ?? null;
-  return unix ? new Date(unix * 1000).toISOString() : null;
+  const epochSeconds = itemPeriodEnd ?? rootPeriodEnd ?? null;
+
+  if (!epochSeconds) return null;
+  return new Date(epochSeconds * 1000).toISOString();
 }
 
 async function syncSubscriptionToBakery(sub: Stripe.Subscription) {
@@ -28,7 +41,17 @@ async function syncSubscriptionToBakery(sub: Stripe.Subscription) {
 
   const priceId = sub.items.data[0]?.price?.id ?? null;
   const isActive = sub.status === 'active' || sub.status === 'trialing';
-  const tier = isActive ? getTierForPriceId(priceId) : 'free';
+  const mappedTier = getTierForPriceId(priceId);
+  const metaPlan = sub.metadata?.plan;
+  const fallbackTier =
+    metaPlan === 'cottage' || metaPlan === 'retail' || metaPlan === 'wholesale'
+      ? metaPlan
+      : 'free';
+  const tier = isActive
+    ? mappedTier !== 'free'
+      ? mappedTier
+      : fallbackTier
+    : 'free';
 
   const payload = {
     stripe_customer_id: customerId,
@@ -38,13 +61,16 @@ async function syncSubscriptionToBakery(sub: Stripe.Subscription) {
     current_period_end: extractPeriodEndIso(sub),
   };
 
-  if (bakeryIdFromMeta) {
-    await admin.from('bakeries').update(payload).eq('id', bakeryIdFromMeta);
-  } else {
-    await admin
-      .from('bakeries')
-      .update(payload)
-      .eq('stripe_customer_id', customerId);
+  const query = bakeryIdFromMeta
+    ? admin.from('bakeries').update(payload).eq('id', bakeryIdFromMeta)
+    : admin
+        .from('bakeries')
+        .update(payload)
+        .eq('stripe_customer_id', customerId);
+
+  const { error } = await query;
+  if (error) {
+    throw new Error(`Supabase update failed: ${error.message}`);
   }
 }
 
@@ -72,25 +98,35 @@ export async function POST(req: Request) {
   try {
     event = stripe.webhooks.constructEvent(rawBody, signature, webhookSecret);
   } catch (err) {
-    const msg =
+    const message =
       err instanceof Error ? err.message : 'Invalid webhook signature.';
-    return NextResponse.json({ error: msg }, { status: 400 });
+    return NextResponse.json({ error: message }, { status: 400 });
   }
 
   try {
     switch (event.type) {
       case 'checkout.session.completed': {
         const session = event.data.object as Stripe.Checkout.Session;
-        if (session.mode === 'subscription' && session.subscription) {
-          const subId =
-            typeof session.subscription === 'string'
-              ? session.subscription
-              : session.subscription.id;
-          const sub = await stripe.subscriptions.retrieve(subId);
+        const subscriptionId =
+          typeof session.subscription === 'string'
+            ? session.subscription
+            : session.subscription?.id;
+
+        if (subscriptionId) {
+          const sub = await stripe.subscriptions.retrieve(subscriptionId);
+          // Carry over checkout metadata if subscription metadata is empty
+          if (!sub.metadata?.bakery_id && session.metadata?.bakery_id) {
+            sub.metadata = {
+              ...sub.metadata,
+              bakery_id: session.metadata.bakery_id,
+              plan: session.metadata.plan ?? '',
+            };
+          }
           await syncSubscriptionToBakery(sub);
         }
         break;
       }
+
       case 'customer.subscription.created':
       case 'customer.subscription.updated':
       case 'customer.subscription.deleted': {
@@ -98,14 +134,15 @@ export async function POST(req: Request) {
         await syncSubscriptionToBakery(sub);
         break;
       }
+
       default:
         break;
     }
 
     return NextResponse.json({ received: true });
   } catch (err) {
-    const msg =
+    const message =
       err instanceof Error ? err.message : 'Webhook handler failed.';
-    return NextResponse.json({ error: msg }, { status: 500 });
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }
