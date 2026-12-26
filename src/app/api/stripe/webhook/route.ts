@@ -3,7 +3,6 @@ import { createClient } from '@supabase/supabase-js';
 import Stripe from 'stripe';
 import { getStripe, getTierForPriceId } from '@/lib/stripe';
 
-export const runtime = 'nodejs';
 
 function getAdminClient() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
