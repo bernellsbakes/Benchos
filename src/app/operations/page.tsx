@@ -2,10 +2,21 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
+import {
+  getEffectiveTier,
+  hasTierAccess,
+  type PlanTier,
+} from '@/lib/plans';
+import { UpgradeGate } from '@/components/UpgradeGate';
 
-type ActiveTab = 'shift_notes' | 'equipment';
+type ActiveTab = 'shift_notes' | 'equipment' | 'checklists';
 type EquipmentType = 'mixer' | 'oven' | 'rack';
 type NotePriority = 'info' | 'warning' | 'urgent';
+type ChecklistTemplateKey =
+  | 'am_baker'
+  | 'pm_baker'
+  | 'foh_cafe'
+  | 'manager_audit';
 
 const RESOLVED_PAGE_SIZE = 30;
 
@@ -32,6 +43,248 @@ interface ShiftNote {
   pinned: boolean;
   resolved: boolean;
   createdAt: string;
+}
+
+interface ChecklistTask {
+  id: string;
+  section: string;
+  text: string;
+}
+
+interface ChecklistTemplate {
+  key: ChecklistTemplateKey;
+  label: string;
+  roleBadge: 'Baker' | 'FOH' | 'Manager';
+  subtitle: string;
+  tasks: ChecklistTask[];
+}
+
+const DEFAULT_CHECKLIST_TEMPLATES: Record<
+  ChecklistTemplateKey,
+  ChecklistTemplate
+> = {
+  am_baker: {
+    key: 'am_baker',
+    label: 'AM Baker · Opening & Bake',
+    roleBadge: 'Baker',
+    subtitle: 'Pre-dawn oven firing, levain check, bake-off, and wholesale packout',
+    tasks: [
+      {
+        id: 'am_1',
+        section: 'Opening & Temps',
+        text: 'Log walk-in cooler, retarder, and freezer temperatures',
+      },
+      {
+        id: 'am_2',
+        section: 'Opening & Temps',
+        text: 'Turn on deck & convection ovens; confirm steam recovery before first load',
+      },
+      {
+        id: 'am_3',
+        section: 'Opening & Temps',
+        text: 'Check overnight levain peak, aroma, and temperature before mixing',
+      },
+      {
+        id: 'am_4',
+        section: 'Bake & Quality',
+        text: 'Pull proofed viennoiserie & laminated doughs; egg-wash and verify proof jiggle',
+      },
+      {
+        id: 'am_5',
+        section: 'Bake & Quality',
+        text: 'Bake breads & pastries per Bake Day Plan; check internal temp / crust color',
+      },
+      {
+        id: 'am_6',
+        section: 'Packout & Handoff',
+        text: 'Pack & label wholesale orders; verify unit counts against packing list',
+      },
+      {
+        id: 'am_7',
+        section: 'Packout & Handoff',
+        text: 'Deliver fresh bakes to FOH display racks and log any shortages or shorts',
+      },
+      {
+        id: 'am_8',
+        section: 'Packout & Handoff',
+        text: 'Post AM shift handoff note for PM crew (levain speed, oven quirks, low stock)',
+      },
+    ],
+  },
+  pm_baker: {
+    key: 'pm_baker',
+    label: 'PM Baker · Mix, Levain & Closing',
+    roleBadge: 'Baker',
+    subtitle: 'Dough mixing, Day -1 sub-recipe prep, levain feed, and bench sanitation',
+    tasks: [
+      {
+        id: 'pm_1',
+        section: 'Mixing & Prep',
+        text: 'Verify tomorrow’s Bake Day Plan quantities and confirm all bowl checklists',
+      },
+      {
+        id: 'pm_2',
+        section: 'Mixing & Prep',
+        text: 'Complete Day -1 sub-recipes, fillings, and soaked fruit/nut inclusions',
+      },
+      {
+        id: 'pm_3',
+        section: 'Mixing & Prep',
+        text: 'Shape & load tomorrow’s cold-proofed doughs into retarder; confirm rack labels',
+      },
+      {
+        id: 'pm_4',
+        section: 'Levain & Scaling',
+        text: 'Feed overnight 100% hydration levain; label container with time, temp & ratio',
+      },
+      {
+        id: 'pm_5',
+        section: 'Levain & Scaling',
+        text: 'Pre-scale dry flours & salt for AM first mix (if scheduled)',
+      },
+      {
+        id: 'pm_6',
+        section: 'Sanitation & Close',
+        text: 'Clean and sanitize spiral mixer, dough sheeter, scales, and shaping benches',
+      },
+      {
+        id: 'pm_7',
+        section: 'Sanitation & Close',
+        text: 'Sweep and mop production floor; take out trash and compost',
+      },
+      {
+        id: 'pm_8',
+        section: 'Sanitation & Close',
+        text: 'Verify ovens off, cooler/retarder doors latched, and post PM shift note',
+      },
+    ],
+  },
+  foh_cafe: {
+    key: 'foh_cafe',
+    label: 'FOH / Café · Open & Close',
+    roleBadge: 'FOH',
+    subtitle: 'Retail display setup, fresh & frozen case restock, and register closeout',
+    tasks: [
+      {
+        id: 'foh_1',
+        section: 'Opening Setup',
+        text: 'Inspect & stock fresh pastry display; verify item name cards and allergen tags',
+      },
+      {
+        id: 'foh_2',
+        section: 'Opening Setup',
+        text: 'Check retail freezer stock and confirm FDA labels on all packaged items',
+      },
+      {
+        id: 'foh_3',
+        section: 'Opening Setup',
+        text: 'Restock pastry bags, boxes, napkins, cups, and coffee/espresso station',
+      },
+      {
+        id: 'foh_4',
+        section: 'Mid-Day Service',
+        text: 'Run mid-morning display consolidation and communicate fast-selling SKUs to BOH',
+      },
+      {
+        id: 'foh_5',
+        section: 'Closing',
+        text: 'Record end-of-day leftover / waste counts by SKU for par adjustments',
+      },
+      {
+        id: 'foh_6',
+        section: 'Closing',
+        text: 'Wipe display glass, counters, and espresso bar; wash trays and tongs',
+      },
+      {
+        id: 'foh_7',
+        section: 'Closing',
+        text: 'Count register drawer, close POS batch, lock doors, and set alarm',
+      },
+    ],
+  },
+  manager_audit: {
+    key: 'manager_audit',
+    label: 'Manager · Daily Audit & Sign-Off',
+    roleBadge: 'Manager',
+    subtitle: 'Food safety, inventory pars, wholesale accuracy, and daily P&L review',
+    tasks: [
+      {
+        id: 'mgr_1',
+        section: 'Food Safety & Compliance',
+        text: 'Verify AM & PM walk-in cooler, retarder, and freezer temperature logs',
+      },
+      {
+        id: 'mgr_2',
+        section: 'Food Safety & Compliance',
+        text: 'Spot-check FDA ingredient/allergen labels and FIFO date dots on prepped items',
+      },
+      {
+        id: 'mgr_3',
+        section: 'Production & Wholesale',
+        text: 'Confirm wholesale orders packed accurately and invoices/deliveries dispatched',
+      },
+      {
+        id: 'mgr_4',
+        section: 'Production & Wholesale',
+        text: 'Log actual bake yields vs. planned par in Bake Day Planner and review waste',
+      },
+      {
+        id: 'mgr_5',
+        section: 'Inventory & Ordering',
+        text: 'Check flour, butter, dairy, and packaging par levels; place distributor orders',
+      },
+      {
+        id: 'mgr_6',
+        section: 'Team & Financials',
+        text: 'Review and resolve open Shift Handoff Notes; verify team timecards / shift coverage',
+      },
+      {
+        id: 'mgr_7',
+        section: 'Team & Financials',
+        text: 'Verify POS sales deposit and update any changed ingredient prices in Costing',
+      },
+    ],
+  },
+};
+
+const TEMPLATE_KEYS: ChecklistTemplateKey[] = [
+  'am_baker',
+  'pm_baker',
+  'foh_cafe',
+  'manager_audit',
+];
+
+function getChecklistStorageKey(bakeryId: string): string {
+  return `benchos_checklists_v1_${bakeryId}`;
+}
+
+function readSavedChecklists(
+  bakeryId: string
+): Partial<Record<ChecklistTemplateKey, ChecklistTask[]>> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(getChecklistStorageKey(bakeryId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSavedChecklists(
+  bakeryId: string,
+  map: Record<ChecklistTemplateKey, ChecklistTask[]>
+) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      getChecklistStorageKey(bakeryId),
+      JSON.stringify(map)
+    );
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
 }
 
 function normalizeEquipmentType(val: string | null | undefined): EquipmentType {
@@ -166,6 +419,8 @@ export default function OperationsPage() {
   const supabase = useMemo(() => createClient(), []);
 
   const [bakeryId, setBakeryId] = useState<string | null>(null);
+  const [bakeryName, setBakeryName] = useState<string>('My Bakery');
+  const [effectiveTier, setEffectiveTier] = useState<PlanTier>('free');
   const [userId, setUserId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('shift_notes');
 
@@ -200,11 +455,41 @@ export default function OperationsPage() {
   const [bakeCycleMins, setBakeCycleMins] = useState<number>(35);
   const [pansPerRack, setPansPerRack] = useState<number>(20);
 
+  // Printable Checklists State
+  const [selectedTemplate, setSelectedTemplate] =
+    useState<ChecklistTemplateKey>('am_baker');
+  const [checklistTasksByKey, setChecklistTasksByKey] = useState<
+    Record<ChecklistTemplateKey, ChecklistTask[]>
+  >({
+    am_baker: DEFAULT_CHECKLIST_TEMPLATES.am_baker.tasks,
+    pm_baker: DEFAULT_CHECKLIST_TEMPLATES.pm_baker.tasks,
+    foh_cafe: DEFAULT_CHECKLIST_TEMPLATES.foh_cafe.tasks,
+    manager_audit: DEFAULT_CHECKLIST_TEMPLATES.manager_audit.tasks,
+  });
+  const [checklistDate, setChecklistDate] = useState<string>('');
+  const [checklistAssignedTo, setChecklistAssignedTo] = useState<string>('');
+  const [includeShiftNotesOnPrint, setIncludeShiftNotesOnPrint] =
+    useState<boolean>(true);
+  const [includeTempLogOnPrint, setIncludeTempLogOnPrint] =
+    useState<boolean>(true);
+  const [checkedTaskIds, setCheckedTaskIds] = useState<Record<string, boolean>>(
+    {}
+  );
+  const [isEditingTasks, setIsEditingTasks] = useState<boolean>(false);
+  const [newTaskSection, setNewTaskSection] = useState<string>('');
+  const [newTaskText, setNewTaskText] = useState<string>('');
+
   // UI Status
   const [loading, setLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const canUseChecklists = hasTierAccess(effectiveTier, 'retail');
+
+  useEffect(() => {
+    setChecklistDate((prev) => prev || new Date().toISOString().slice(0, 10));
+  }, []);
 
   const loadEquipIntoEditor = (item: EquipmentProfile) => {
     setEditingEquipId(item.id);
@@ -265,38 +550,72 @@ export default function OperationsPage() {
         const activeBakeryId = String(resolvedBakeryId);
         setBakeryId(activeBakeryId);
 
-        const [equipRes, activeNotesRes, memberRes] = await Promise.all([
-          supabase
-            .from('equipment_profiles')
-            .select(
-              'id, name, equipment_type, max_bowl_capacity_kg, min_fill_warning_pct, default_friction_factor_f, deck_count, units_per_deck, bake_cycle_mins, pans_per_rack, created_at'
-            )
-            .eq('bakery_id', activeBakeryId)
-            .order('equipment_type', { ascending: true })
-            .order('name', { ascending: true }),
-          supabase
-            .from('shift_notes')
-            .select(
-              'id, author_id, author_name, message, priority, pinned, resolved, created_at'
-            )
-            .eq('bakery_id', activeBakeryId)
-            .eq('resolved', false)
-            .order('pinned', { ascending: false })
-            .order('created_at', { ascending: false }),
-          currentUser?.id
-            ? supabase
-                .from('bakery_members')
-                .select('display_name')
-                .eq('bakery_id', activeBakeryId)
-                .eq('user_id', currentUser.id)
-                .maybeSingle()
-            : Promise.resolve({ data: null, error: null }),
-        ]);
+        const [bakeryRes, equipRes, activeNotesRes, memberRes] =
+          await Promise.all([
+            supabase
+              .from('bakeries')
+              .select('name, subscription_tier, subscription_status')
+              .eq('id', activeBakeryId)
+              .maybeSingle(),
+            supabase
+              .from('equipment_profiles')
+              .select(
+                'id, name, equipment_type, max_bowl_capacity_kg, min_fill_warning_pct, default_friction_factor_f, deck_count, units_per_deck, bake_cycle_mins, pans_per_rack, created_at'
+              )
+              .eq('bakery_id', activeBakeryId)
+              .order('equipment_type', { ascending: true })
+              .order('name', { ascending: true }),
+            supabase
+              .from('shift_notes')
+              .select(
+                'id, author_id, author_name, message, priority, pinned, resolved, created_at'
+              )
+              .eq('bakery_id', activeBakeryId)
+              .eq('resolved', false)
+              .order('pinned', { ascending: false })
+              .order('created_at', { ascending: false }),
+            currentUser?.id
+              ? supabase
+                  .from('bakery_members')
+                  .select('display_name')
+                  .eq('bakery_id', activeBakeryId)
+                  .eq('user_id', currentUser.id)
+                  .maybeSingle()
+              : Promise.resolve({ data: null, error: null }),
+          ]);
 
         if (!active) return;
 
-        const firstErr = equipRes.error || activeNotesRes.error;
+        const firstErr =
+          bakeryRes.error || equipRes.error || activeNotesRes.error;
         if (firstErr) throw new Error(firstErr.message);
+
+        if (bakeryRes.data) {
+          setBakeryName(bakeryRes.data.name ?? 'My Bakery');
+          setEffectiveTier(
+            getEffectiveTier(
+              bakeryRes.data.subscription_tier,
+              bakeryRes.data.subscription_status
+            )
+          );
+        }
+
+        // Load customized checklists from localStorage if present
+        const savedChecklists = readSavedChecklists(activeBakeryId);
+        setChecklistTasksByKey({
+          am_baker:
+            savedChecklists.am_baker ??
+            DEFAULT_CHECKLIST_TEMPLATES.am_baker.tasks,
+          pm_baker:
+            savedChecklists.pm_baker ??
+            DEFAULT_CHECKLIST_TEMPLATES.pm_baker.tasks,
+          foh_cafe:
+            savedChecklists.foh_cafe ??
+            DEFAULT_CHECKLIST_TEMPLATES.foh_cafe.tasks,
+          manager_audit:
+            savedChecklists.manager_audit ??
+            DEFAULT_CHECKLIST_TEMPLATES.manager_audit.tasks,
+        });
 
         const defaultName =
           memberRes.data?.display_name?.trim() ||
@@ -355,6 +674,9 @@ export default function OperationsPage() {
     }
 
     loadAll();
+    return () => {
+      active = false;
+    };
   }, [supabase]);
 
   const loadResolvedPage = async (offset: number) => {
@@ -420,6 +742,101 @@ export default function OperationsPage() {
         return b.createdAt.localeCompare(a.createdAt);
       });
   }, [activeNotes, resolvedNotes, showResolvedNotes, priorityFilter]);
+
+  // Checklist helpers
+  const activeTemplateMeta = DEFAULT_CHECKLIST_TEMPLATES[selectedTemplate];
+  const currentChecklistTasks = checklistTasksByKey[selectedTemplate] ?? [];
+
+  const groupedChecklistSections = useMemo(() => {
+    const order: string[] = [];
+    const map = new Map<string, ChecklistTask[]>();
+
+    for (const task of currentChecklistTasks) {
+      const sec = task.section.trim() || 'General';
+      if (!map.has(sec)) {
+        order.push(sec);
+        map.set(sec, []);
+      }
+      map.get(sec)!.push(task);
+    }
+
+    return order.map((section) => ({
+      section,
+      tasks: map.get(section) ?? [],
+    }));
+  }, [currentChecklistTasks]);
+
+  const updateCurrentTasks = (nextTasks: ChecklistTask[]) => {
+    setChecklistTasksByKey((prev) => {
+      const next = { ...prev, [selectedTemplate]: nextTasks };
+      if (bakeryId) {
+        writeSavedChecklists(bakeryId, next);
+      }
+      return next;
+    });
+  };
+
+  const handleAddChecklistTask = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanText = newTaskText.trim();
+    if (!cleanText) return;
+    const defaultSection =
+      groupedChecklistSections[groupedChecklistSections.length - 1]?.section ??
+      'General';
+    const nextTask: ChecklistTask = {
+      id: `task_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      section: newTaskSection.trim() || defaultSection,
+      text: cleanText,
+    };
+    updateCurrentTasks([...currentChecklistTasks, nextTask]);
+    setNewTaskText('');
+  };
+
+  const handleEditChecklistTask = (
+    taskId: string,
+    patch: Partial<ChecklistTask>
+  ) => {
+    updateCurrentTasks(
+      currentChecklistTasks.map((t) =>
+        t.id === taskId ? { ...t, ...patch } : t
+      )
+    );
+  };
+
+  const handleMoveChecklistTask = (
+    taskId: string,
+    direction: 'up' | 'down'
+  ) => {
+    const idx = currentChecklistTasks.findIndex((t) => t.id === taskId);
+    if (idx === -1) return;
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= currentChecklistTasks.length) return;
+    const next = [...currentChecklistTasks];
+    const [moved] = next.splice(idx, 1);
+    next.splice(targetIdx, 0, moved);
+    updateCurrentTasks(next);
+  };
+
+  const handleRemoveChecklistTask = (taskId: string) => {
+    updateCurrentTasks(currentChecklistTasks.filter((t) => t.id !== taskId));
+  };
+
+  const handleResetTemplate = () => {
+    if (
+      !window.confirm(
+        `Reset "${activeTemplateMeta.label}" back to its default tasks?`
+      )
+    ) {
+      return;
+    }
+    updateCurrentTasks(DEFAULT_CHECKLIST_TEMPLATES[selectedTemplate].tasks);
+    setCheckedTaskIds({});
+    setStatusMsg(`Reset "${activeTemplateMeta.label}" to default tasks.`);
+  };
+
+  const handleToggleScreenCheck = (taskId: string) => {
+    setCheckedTaskIds((prev) => ({ ...prev, [taskId]: !prev[taskId] }));
+  };
 
   const handlePostNote = async () => {
     if (!bakeryId) return;
@@ -743,20 +1160,24 @@ export default function OperationsPage() {
     }
   };
 
+  const completedChecklistCount = currentChecklistTasks.filter(
+    (t) => checkedTaskIds[t.id]
+  ).length;
+
   return (
-    <main className="min-h-screen bg-stone-950 text-stone-100 p-4 md:p-8">
+    <main className="min-h-screen bg-stone-950 text-stone-100 p-4 md:p-8 print:bg-white print:text-black print:p-0">
       <div className="max-w-6xl mx-auto space-y-6">
-        {/* Header */}
-        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-800 pb-4">
+        {/* Header (hidden on print) */}
+        <header className="print:hidden flex flex-wrap items-center justify-between gap-4 border-b border-stone-800 pb-4">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-amber-400">
               BenchOS · Operations Hub
             </h1>
             <p className="text-sm text-stone-400">
-              Coordinate AM/PM shift handoffs and configure mixers, deck ovens, and speed racks.
+              Coordinate AM/PM shift handoffs, configure shop equipment, and print daily manager &amp; baker checklists.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => {
@@ -787,24 +1208,39 @@ export default function OperationsPage() {
             >
               Equipment Profiles ({equipment.length})
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('checklists');
+                setStatusMsg(null);
+                setError(null);
+              }}
+              className={`px-3.5 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
+                activeTab === 'checklists'
+                  ? 'bg-amber-500 text-stone-950'
+                  : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
+              }`}
+            >
+              Printable Checklists {!canUseChecklists ? '· Retail' : ''}
+            </button>
           </div>
         </header>
 
         {error && (
-          <div className="p-4 rounded-xl bg-red-950/60 border border-red-800 text-red-200 text-sm">
+          <div className="print:hidden p-4 rounded-xl bg-red-950/60 border border-red-800 text-red-200 text-sm">
             {error}
           </div>
         )}
 
         {statusMsg && (
-          <div className="p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-800 text-emerald-300 text-sm">
+          <div className="print:hidden p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-800 text-emerald-300 text-sm">
             {statusMsg}
           </div>
         )}
 
         {loading ? (
           <div className="p-8 rounded-xl bg-stone-900 border border-stone-800 text-sm text-stone-400">
-            Loading shift notes and equipment profiles...
+            Loading shift notes, equipment profiles, and checklists...
           </div>
         ) : activeTab === 'shift_notes' ? (
           /* TAB 1: SHIFT HANDOFF NOTES */
@@ -1024,7 +1460,7 @@ export default function OperationsPage() {
               )}
             </section>
           </div>
-        ) : (
+        ) : activeTab === 'equipment' ? (
           /* TAB 2: EQUIPMENT PROFILES */
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Sidebar: Saved Equipment */}
@@ -1284,6 +1720,409 @@ export default function OperationsPage() {
                     />
                   </div>
                 )}
+              </div>
+            </section>
+          </div>
+        ) : !canUseChecklists ? (
+          /* TAB 3: PRINTABLE CHECKLISTS (GATED TO RETAIL+) */
+          <UpgradeGate
+            requiredTier="retail"
+            title="Unlock Printable Manager & Baker Shift Checklists"
+            description="Customize and print daily AM Baker, PM Closing, FOH/Café, and Manager Audit clipboard sheets—complete with cooler temp logs, active shift handoff notes, and sign-off strips. Included on the Retail plan."
+          />
+        ) : (
+          /* TAB 3: PRINTABLE MANAGER & BAKER CHECKLISTS */
+          <div className="space-y-6">
+            {/* Screen-Only Controls */}
+            <section className="print:hidden bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 pb-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  {TEMPLATE_KEYS.map((key) => {
+                    const tpl = DEFAULT_CHECKLIST_TEMPLATES[key];
+                    const active = selectedTemplate === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => {
+                          setSelectedTemplate(key);
+                          setCheckedTaskIds({});
+                          setStatusMsg(null);
+                        }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                          active
+                            ? 'bg-amber-500 text-stone-950'
+                            : 'bg-stone-950 border border-stone-800 text-stone-300 hover:border-stone-700'
+                        }`}
+                      >
+                        {tpl.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingTasks((prev) => !prev)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                      isEditingTasks
+                        ? 'bg-amber-500/20 border-amber-500/60 text-amber-300'
+                        : 'bg-stone-800 hover:bg-stone-700 border-stone-700 text-stone-200'
+                    }`}
+                  >
+                    {isEditingTasks ? 'Done Customizing' : 'Customize Tasks'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="px-4 py-1.5 rounded-lg bg-stone-100 hover:bg-white text-xs font-bold text-stone-950 transition cursor-pointer"
+                  >
+                    Print Checklist
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-3">
+                  <label className="block text-xs text-stone-400 mb-1">
+                    Shift Date
+                  </label>
+                  <input
+                    type="date"
+                    value={checklistDate}
+                    onChange={(e) => setChecklistDate(e.target.value)}
+                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                  />
+                </div>
+                <div className="sm:col-span-4">
+                  <label className="block text-xs text-stone-400 mb-1">
+                    Assigned Baker / Manager (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Leave blank to hand-write on clipboard"
+                    value={checklistAssignedTo}
+                    onChange={(e) => setChecklistAssignedTo(e.target.value)}
+                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+                <div className="sm:col-span-5 flex flex-wrap items-center gap-4 pb-1.5">
+                  <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeTempLogOnPrint}
+                      onChange={(e) =>
+                        setIncludeTempLogOnPrint(e.target.checked)
+                      }
+                      className="accent-amber-500"
+                    />
+                    Include Temp Log Strip
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeShiftNotesOnPrint}
+                      onChange={(e) =>
+                        setIncludeShiftNotesOnPrint(e.target.checked)
+                      }
+                      className="accent-amber-500"
+                    />
+                    Include Active Shift Notes ({activeNotes.length})
+                  </label>
+                </div>
+              </div>
+
+              {/* Screen-Only Task Customizer */}
+              {isEditingTasks && (
+                <div className="pt-4 border-t border-stone-800 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-amber-400">
+                      Edit Tasks for {activeTemplateMeta.label}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleResetTemplate}
+                      className="px-2.5 py-1 rounded bg-stone-950 hover:bg-stone-800 border border-stone-700 text-[11px] text-stone-300 cursor-pointer"
+                    >
+                      Reset to Default Template
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    {currentChecklistTasks.map((task, idx) => (
+                      <div
+                        key={task.id}
+                        className="grid grid-cols-12 gap-2 items-center bg-stone-950 border border-stone-800 rounded-lg p-2"
+                      >
+                        <div className="col-span-1 flex flex-col items-center gap-0.5">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() =>
+                              handleMoveChecklistTask(task.id, 'up')
+                            }
+                            className="text-[11px] text-stone-400 hover:text-amber-300 disabled:opacity-25 cursor-pointer"
+                            title="Move up"
+                          >
+                            ▲
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === currentChecklistTasks.length - 1}
+                            onClick={() =>
+                              handleMoveChecklistTask(task.id, 'down')
+                            }
+                            className="text-[11px] text-stone-400 hover:text-amber-300 disabled:opacity-25 cursor-pointer"
+                            title="Move down"
+                          >
+                            ▼
+                          </button>
+                        </div>
+                        <div className="col-span-3">
+                          <input
+                            type="text"
+                            value={task.section}
+                            onChange={(e) =>
+                              handleEditChecklistTask(task.id, {
+                                section: e.target.value,
+                              })
+                            }
+                            placeholder="Section"
+                            className="w-full rounded bg-stone-900 border border-stone-700 px-2 py-1 text-xs text-stone-200"
+                          />
+                        </div>
+                        <div className="col-span-7">
+                          <input
+                            type="text"
+                            value={task.text}
+                            onChange={(e) =>
+                              handleEditChecklistTask(task.id, {
+                                text: e.target.value,
+                              })
+                            }
+                            placeholder="Checklist task..."
+                            className="w-full rounded bg-stone-900 border border-stone-700 px-2 py-1 text-xs text-stone-100"
+                          />
+                        </div>
+                        <div className="col-span-1 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveChecklistTask(task.id)}
+                            className="px-2 py-1 rounded text-xs text-stone-400 hover:text-red-300 hover:bg-red-950/60 cursor-pointer"
+                            title="Remove task"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <form
+                    onSubmit={handleAddChecklistTask}
+                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1"
+                  >
+                    <input
+                      type="text"
+                      placeholder="Section (e.g., Closing)"
+                      value={newTaskSection}
+                      onChange={(e) => setNewTaskSection(e.target.value)}
+                      className="sm:col-span-3 rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-xs text-stone-100 focus:outline-none focus:border-amber-500"
+                    />
+                    <input
+                      type="text"
+                      required
+                      placeholder="Add a custom checklist task..."
+                      value={newTaskText}
+                      onChange={(e) => setNewTaskText(e.target.value)}
+                      className="sm:col-span-7 rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-xs text-stone-100 focus:outline-none focus:border-amber-500"
+                    />
+                    <button
+                      type="submit"
+                      className="sm:col-span-2 rounded-md bg-amber-500 hover:bg-amber-400 px-3 py-1.5 text-xs font-bold text-stone-950 cursor-pointer"
+                    >
+                      + Add Task
+                    </button>
+                  </form>
+                </div>
+              )}
+            </section>
+
+            {/* Printable Clipboard Sheet */}
+            <section className="bg-white text-black rounded-xl p-6 md:p-8 border border-stone-300 space-y-5 print:border-0 print:rounded-none print:p-0">
+              {/* Sheet Header */}
+              <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-black pb-3">
+                <div>
+                  <div className="text-[11px] uppercase tracking-widest font-bold text-neutral-600">
+                    {bakeryName} · BenchOS {activeTemplateMeta.roleBadge} Checklist
+                  </div>
+                  <h2 className="text-2xl font-black tracking-tight mt-0.5">
+                    {activeTemplateMeta.label}
+                  </h2>
+                  <p className="text-xs text-neutral-700 mt-0.5">
+                    {activeTemplateMeta.subtitle}
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 text-xs min-w-[230px]">
+                  <div className="border border-black px-2.5 py-1.5">
+                    <div className="text-[10px] uppercase font-bold text-neutral-600">
+                      Date
+                    </div>
+                    <div className="font-mono font-bold text-sm">
+                      {checklistDate || '____ / ____ / ____'}
+                    </div>
+                  </div>
+                  <div className="border border-black px-2.5 py-1.5">
+                    <div className="text-[10px] uppercase font-bold text-neutral-600">
+                      Lead / Staff
+                    </div>
+                    <div className="font-semibold text-sm truncate">
+                      {checklistAssignedTo.trim() || '______________'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Optional Food-Safety & Bench Temp Strip */}
+              {includeTempLogOnPrint && (
+                <div className="border border-black p-3 bg-neutral-50">
+                  <div className="text-[10px] uppercase tracking-wider font-black mb-2">
+                    Shift Temperature Log (°F / °C)
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                    <div>
+                      <span className="font-bold">Walk-In Cooler:</span>{' '}
+                      ________
+                    </div>
+                    <div>
+                      <span className="font-bold">Retarder / Freezer:</span>{' '}
+                      ________
+                    </div>
+                    <div>
+                      <span className="font-bold">Room / Flour:</span>{' '}
+                      ________
+                    </div>
+                    <div>
+                      <span className="font-bold">Levain / Time:</span>{' '}
+                      ________
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Optional Active Shift Handoff Notes */}
+              {includeShiftNotesOnPrint && activeNotes.length > 0 && (
+                <div className="border-2 border-black p-3 space-y-1.5">
+                  <div className="text-[11px] uppercase tracking-wider font-black">
+                    Active Shift Handoff Notes ({activeNotes.length})
+                  </div>
+                  <ul className="space-y-1 text-xs">
+                    {activeNotes.slice(0, 6).map((note) => (
+                      <li
+                        key={note.id}
+                        className="flex items-start gap-2 leading-snug"
+                      >
+                        <span className="font-black uppercase text-[10px] border border-black px-1 py-0.5 shrink-0">
+                          {note.priority}
+                        </span>
+                        <span>
+                          <strong>{note.authorName}:</strong> {note.message}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Interactive + Printable Task Sections */}
+              <div className="space-y-4">
+                <div className="print:hidden flex items-center justify-between text-xs text-neutral-600">
+                  <span>
+                    Tap tasks to check off on tablet, or click{' '}
+                    <strong>Print Checklist</strong> for a clean clipboard sheet.
+                  </span>
+                  <span className="font-mono font-bold text-black">
+                    {completedChecklistCount} / {currentChecklistTasks.length}{' '}
+                    done
+                  </span>
+                </div>
+
+                {groupedChecklistSections.map((group) => (
+                  <div key={group.section} className="space-y-1.5">
+                    <h3 className="text-xs font-black uppercase tracking-wider border-b border-black pb-1">
+                      {group.section}
+                    </h3>
+                    <table className="w-full text-sm text-left border-collapse">
+                      <thead>
+                        <tr className="text-[10px] uppercase text-neutral-600 border-b border-neutral-300">
+                          <th className="py-1 w-8">✓</th>
+                          <th className="py-1 pr-3">Task</th>
+                          <th className="py-1 pl-3 w-32 text-right">
+                            Time / Init.
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-neutral-300">
+                        {group.tasks.map((task) => {
+                          const checked = Boolean(checkedTaskIds[task.id]);
+                          return (
+                            <tr
+                              key={task.id}
+                              onClick={() => handleToggleScreenCheck(task.id)}
+                              className="cursor-pointer hover:bg-neutral-100 print:hover:bg-white"
+                            >
+                              <td className="py-2 text-lg leading-none align-top">
+                                <span className="print:hidden">
+                                  {checked ? '☑' : '☐'}
+                                </span>
+                                <span className="hidden print:inline">☐</span>
+                              </td>
+                              <td
+                                className={`py-2 pr-3 leading-snug ${
+                                  checked
+                                    ? 'line-through text-neutral-400 print:no-underline print:text-black'
+                                    : 'text-black'
+                                }`}
+                              >
+                                {task.text}
+                              </td>
+                              <td className="py-2 pl-3 text-right font-mono text-xs text-neutral-500">
+                                _____ / ___
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                ))}
+              </div>
+
+              {/* Handwritten Shift Notes Box */}
+              <div className="border border-neutral-400 p-3 space-y-4">
+                <div className="text-[10px] uppercase tracking-wider font-bold text-neutral-600">
+                  Shift Notes / Low-Stock Callouts / Maintenance Issues
+                </div>
+                <div className="border-b border-neutral-300 h-4" />
+                <div className="border-b border-neutral-300 h-4" />
+              </div>
+
+              {/* Baker & Manager Sign-Off Footer */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-3 border-t-2 border-black text-xs">
+                <div>
+                  <span className="font-bold">Completed By:</span>{' '}
+                  ___________________
+                </div>
+                <div>
+                  <span className="font-bold">Manager Verification:</span>{' '}
+                  ______________
+                </div>
+                <div>
+                  <span className="font-bold">Sign-Off Time:</span>{' '}
+                  ______________
+                </div>
               </div>
             </section>
           </div>

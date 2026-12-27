@@ -25,6 +25,9 @@ import {
   SubRecipeRecord,
   roundTo,
 } from '@/lib/math/types';
+import IngredientCostPasteModal, {
+  PastedIngredientCostRow,
+} from '@/components/IngredientCostPasteModal';
 
 const BAKE_DAYS_PAGE_SIZE = 30;
 const UPDATE_CHUNK_SIZE = 10;
@@ -120,6 +123,49 @@ function normalizeStorageZone(zone: string | null | undefined): StorageZone {
     return zone;
   }
   return 'inclusions_pantry';
+}
+
+function inferNewIngredientMeta(name: string): {
+  storageZone: StorageZone;
+  isFlour: boolean;
+  allergens: string[];
+} {
+  const lower = name.toLowerCase();
+  const isNutFlour = /\b(almond|coconut|hazelnut|pistachio|walnut|pecan|cashew)\b/.test(
+    lower
+  );
+  const isFlour =
+    !isNutFlour &&
+    /\b(flour|wheat|rye|spelt|semolina|einkorn|kamut|durum|sir\s+galahad|sir\s+lancelot|special\s+patent|t55|t65|t85|tipo\s+00)\b/.test(
+      lower
+    );
+
+  const isCold = /\b(butter|milk|cream|egg|eggs|yolk|yogurt|cheese|cheddar|mascarpone|ricotta|buttermilk|sour\s+cream)\b/.test(
+    lower
+  );
+
+  const allergens: string[] = [];
+  if (isFlour || /\bwheat\b/.test(lower)) allergens.push('Wheat');
+  if (/\b(butter|milk|cream|cheese|cheddar|mascarpone|ricotta|yogurt|whey|buttermilk)\b/.test(lower)) {
+    allergens.push('Milk');
+  }
+  if (/\b(egg|eggs|yolk|albumen)\b/.test(lower)) allergens.push('Eggs');
+  if (/\b(almond|walnut|pecan|hazelnut|pistachio|cashew|macadamia|pine\s+nut)\b/.test(lower)) {
+    allergens.push('Tree Nuts');
+  }
+  if (/\bsesame|tahini\b/.test(lower)) allergens.push('Sesame');
+  if (/\bpeanut\b/.test(lower)) allergens.push('Peanuts');
+  if (/\bsoy\b/.test(lower)) allergens.push('Soybeans');
+
+  return {
+    storageZone: isFlour
+      ? 'dry_flours'
+      : isCold
+      ? 'cold_dairy_eggs'
+      : 'inclusions_pantry',
+    isFlour,
+    allergens,
+  };
 }
 
 function normalizeStage(stage: string | null | undefined): FormulaStage {
@@ -333,6 +379,11 @@ export default function CostingPage() {
   const [selectedBakeDayId, setSelectedBakeDayId] = useState<string>('');
   const [syncingBakeDay, setSyncingBakeDay] = useState<boolean>(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+
+  // Bulk Price Paste Modal state
+  const [showCostPasteModal, setShowCostPasteModal] = useState<boolean>(false);
+  const [applyingBulkPaste, setApplyingBulkPaste] = useState<boolean>(false);
+  const [bulkImportMsg, setBulkImportMsg] = useState<string | null>(null);
 
   const [ingredientSearch, setIngredientSearch] = useState('');
   const [onlyUsedIngredients, setOnlyUsedIngredients] = useState(false);
@@ -754,6 +805,134 @@ export default function CostingPage() {
       active = false;
     };
   }, [supabase]);
+
+  const handleApplyPastedCosts = async (rows: PastedIngredientCostRow[]) => {
+    if (!bakeryId || rows.length === 0) return;
+
+    setApplyingBulkPaste(true);
+    setError(null);
+    setBulkImportMsg(null);
+
+    try {
+      const existingByLower = new Map<string, IngredientRecord>(
+        ingredients.map((i) => [i.nameEn.trim().toLowerCase(), i])
+      );
+
+      // Deduplicate new ingredients to create
+      const toCreateMap = new Map<string, string>();
+      for (const row of rows) {
+        if (row.targetIngredientId !== '__create__') continue;
+        const cleanName = row.newIngredientName.trim() || row.pastedName.trim();
+        if (!cleanName) continue;
+        const lower = cleanName.toLowerCase();
+        if (!existingByLower.has(lower) && !toCreateMap.has(lower)) {
+          toCreateMap.set(lower, cleanName);
+        }
+      }
+
+      const newlyCreatedRecords: IngredientRecord[] = [];
+      const createdIdByLower = new Map<string, string>();
+
+      if (toCreateMap.size > 0) {
+        const insertPayloads = Array.from(toCreateMap.values()).map((nameEn) => {
+          const meta = inferNewIngredientMeta(nameEn);
+          return {
+            bakery_id: bakeryId,
+            name_en: nameEn,
+            storage_zone: meta.storageZone,
+            is_flour: meta.isFlour,
+            hydration_pct: 0,
+            allergens: meta.allergens,
+          };
+        });
+
+        const { data: insertedIngs, error: insErr } = await supabase
+          .from('ingredients')
+          .insert(insertPayloads)
+          .select(
+            'id, name_en, storage_zone, is_flour, hydration_pct, allergens'
+          );
+
+        if (insErr || !insertedIngs) {
+          throw new Error(
+            insErr?.message || 'Failed to create new ingredients from pasted sheet.'
+          );
+        }
+
+        for (const row of insertedIngs) {
+          const nameLower = String(row.name_en ?? '').toLowerCase();
+          const rec: IngredientRecord = {
+            id: row.id,
+            nameEn: row.name_en,
+            storageZone: normalizeStorageZone(row.storage_zone),
+            isFlour: Boolean(row.is_flour),
+            hydrationPct: Number(row.hydration_pct ?? 0),
+            isWater: nameLower.includes('water'),
+            isLevain:
+              nameLower.includes('levain') || nameLower.includes('starter'),
+            allergens: Array.isArray(row.allergens) ? row.allergens : [],
+          };
+          newlyCreatedRecords.push(rec);
+          createdIdByLower.set(nameLower.trim(), rec.id);
+        }
+      }
+
+      if (newlyCreatedRecords.length > 0) {
+        setIngredients((prev) =>
+          [...prev, ...newlyCreatedRecords].sort((a, b) =>
+            a.nameEn.localeCompare(b.nameEn)
+          )
+        );
+      }
+
+      const appliedIds: string[] = [];
+      setIngredientCosts((prev) => {
+        const next = { ...prev };
+
+        for (const row of rows) {
+          let targetId = row.targetIngredientId;
+          if (targetId === '__create__') {
+            const cleanName = (
+              row.newIngredientName.trim() || row.pastedName.trim()
+            ).toLowerCase();
+            targetId =
+              createdIdByLower.get(cleanName) ??
+              existingByLower.get(cleanName)?.id ??
+              '';
+          }
+          if (!targetId) continue;
+
+          const prevDraft = next[targetId];
+          next[targetId] = {
+            priceInput: Math.max(0, row.priceInput),
+            costInputMode: row.costInputMode,
+            supplierName:
+              row.supplierName.trim() || prevDraft?.supplierName || '',
+          };
+          dirtyIngredientIdsRef.current.add(targetId);
+          appliedIds.push(targetId);
+        }
+
+        return next;
+      });
+
+      setHasUnsaved(true);
+      setSaveMessage(null);
+      setBulkImportMsg(
+        `Applied ${appliedIds.length} pasted price${
+          appliedIds.length === 1 ? '' : 's'
+        }${
+          newlyCreatedRecords.length > 0
+            ? ` (created ${newlyCreatedRecords.length} new ingredient${
+                newlyCreatedRecords.length === 1 ? '' : 's'
+              })`
+            : ''
+        }. Review below and click "Save Costing Data" to persist.`
+      );
+    } finally {
+      setApplyingBulkPaste(false);
+    }
+  };
 
   const handleLoadOlderBakeDays = async () => {
     if (!bakeryId || loadingMoreDays) return;
@@ -1381,6 +1560,7 @@ export default function CostingPage() {
       writeStoredVolumes(activeBakeryId, nextSkuDrafts);
 
       setHasUnsaved(false);
+      setBulkImportMsg(null);
       setSaveMessage(
         `Saved at ${new Date().toLocaleTimeString([], {
           hour: '2-digit',
@@ -1741,6 +1921,13 @@ export default function CostingPage() {
                   3. Ingredient Unit Costs
                 </h2>
                 <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowCostPasteModal(true)}
+                    className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs font-semibold text-amber-300 transition cursor-pointer"
+                  >
+                    Bulk Paste Prices
+                  </button>
                   <label className="flex items-center gap-1.5 text-xs text-stone-300 cursor-pointer">
                     <input
                       type="checkbox"
@@ -1759,6 +1946,12 @@ export default function CostingPage() {
                   />
                 </div>
               </div>
+
+              {bulkImportMsg && (
+                <div className="text-xs text-emerald-400 bg-emerald-950/40 border border-emerald-800/70 rounded-lg px-3 py-2">
+                  {bulkImportMsg}
+                </div>
+              )}
 
               {filteredIngredients.length === 0 ? (
                 <p className="text-sm text-stone-400">
@@ -2213,6 +2406,17 @@ export default function CostingPage() {
           </>
         )}
       </div>
+
+      <IngredientCostPasteModal
+        isOpen={showCostPasteModal}
+        onClose={() => setShowCostPasteModal(false)}
+        existingIngredients={ingredients.map((i) => ({
+          id: i.id,
+          nameEn: i.nameEn,
+        }))}
+        applying={applyingBulkPaste}
+        onApplyCosts={handleApplyPastedCosts}
+      />
     </main>
   );
 }

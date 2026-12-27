@@ -1048,7 +1048,7 @@ export default function SubRecipesPage() {
                       onClick={() => setShowImportModal(true)}
                       className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs font-semibold text-amber-300 cursor-pointer"
                     >
-                      Import Photo / Link
+                      Import / Paste
                     </button>
                     {editingSubId && (
                       <button
