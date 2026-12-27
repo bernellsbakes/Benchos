@@ -1,7 +1,14 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
+import {
+  getEffectiveTier,
+  hasFeatureAccess,
+  type PlanTier,
+} from '@/lib/plans';
+import { UpgradeGate } from '@/components/UpgradeGate';
 import {
   FdaLabelOutput,
   LabelBakeryMeta,
@@ -170,6 +177,7 @@ export default function LabelsAndBenchPage() {
   const supabase = useMemo(() => createClient(), []);
 
   const [bakeryId, setBakeryId] = useState<string | null>(null);
+  const [effectiveTier, setEffectiveTier] = useState<PlanTier>('free');
   const [activeTab, setActiveTab] = useState<ActiveTab>('labels');
 
   const [ingredients, setIngredients] = useState<IngredientRecord[]>([]);
@@ -218,6 +226,10 @@ export default function LabelsAndBenchPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const canPrintLabels = hasFeatureAccess(effectiveTier, 'printable_labels');
+  const canUseSpanish = hasFeatureAccess(effectiveTier, 'spanish_ui');
+  const isBilingualActive = bilingualMode && canUseSpanish;
+
   useEffect(() => {
     setBakeDateLabel((prev) => prev || new Date().toISOString().slice(0, 10));
   }, []);
@@ -258,7 +270,7 @@ export default function LabelsAndBenchPage() {
           supabase
             .from('bakeries')
             .select(
-              'name, business_address, show_cottage_disclaimer, cottage_food_disclaimer'
+              'name, business_address, show_cottage_disclaimer, cottage_food_disclaimer, subscription_tier, subscription_status'
             )
             .eq('id', activeBakeryId)
             .maybeSingle(),
@@ -316,6 +328,12 @@ export default function LabelsAndBenchPage() {
         if (firstErr) throw new Error(firstErr.message);
 
         if (bakeryRes.data) {
+          setEffectiveTier(
+            getEffectiveTier(
+              bakeryRes.data.subscription_tier,
+              bakeryRes.data.subscription_status
+            )
+          );
           setBakeryMeta({
             bakeryName: bakeryRes.data.name ?? DEFAULT_BAKERY_META.bakeryName,
             businessAddress: bakeryRes.data.business_address ?? '',
@@ -893,7 +911,7 @@ export default function LabelsAndBenchPage() {
   };
 
   const handleCopyThermal = async () => {
-    if (!fdaLabel || !effectiveSku) return;
+    if (!canPrintLabels || !fdaLabel || !effectiveSku) return;
     try {
       await navigator.clipboard.writeText(fdaLabel.plainTextThermalBlock);
       setCopiedId(effectiveSku.id);
@@ -979,7 +997,7 @@ export default function LabelsAndBenchPage() {
               BenchOS · Labels &amp; Bench Sheets
             </h1>
             <p className="text-sm text-stone-400">
-              Generate FDA Big 9 allergen labels and bilingual paper-ready production bench sheets.
+              Generate FDA Big 9 allergen labels and paper-ready production bench sheets.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -992,7 +1010,7 @@ export default function LabelsAndBenchPage() {
                   : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
               }`}
             >
-              FDA Allergen Labels
+              FDA Allergen Labels {!canPrintLabels ? '· Preview' : ''}
             </button>
             <button
               type="button"
@@ -1005,14 +1023,23 @@ export default function LabelsAndBenchPage() {
             >
               Printable Bench Sheet
             </button>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              disabled={loading || !selectedSku}
-              className="px-4 py-2 rounded-lg bg-stone-100 hover:bg-white disabled:opacity-50 text-sm font-semibold text-stone-950 transition cursor-pointer"
-            >
-              Print Page
-            </button>
+            {activeTab === 'labels' && !canPrintLabels ? (
+              <Link
+                href="/settings?tab=billing"
+                className="px-4 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-sm font-semibold text-amber-300 transition"
+              >
+                🔒 Unlock Label Print
+              </Link>
+            ) : (
+              <button
+                type="button"
+                onClick={() => window.print()}
+                disabled={loading || !selectedSku}
+                className="px-4 py-2 rounded-lg bg-stone-100 hover:bg-white disabled:opacity-50 text-sm font-semibold text-stone-950 transition cursor-pointer"
+              >
+                {activeTab === 'labels' ? 'Print Label' : 'Print Bench Sheet'}
+              </button>
+            )}
           </div>
         </header>
 
@@ -1162,14 +1189,26 @@ export default function LabelsAndBenchPage() {
                         className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
                       />
                     </div>
-                    <label className="flex items-center gap-2 text-xs text-stone-300 pb-2 cursor-pointer">
+                    <label
+                      className={`flex items-center gap-2 text-xs pb-2 ${
+                        canUseSpanish
+                          ? 'text-stone-300 cursor-pointer'
+                          : 'text-stone-500 cursor-not-allowed'
+                      }`}
+                      title={
+                        canUseSpanish
+                          ? 'Show Spanish ingredient names alongside English'
+                          : 'Bilingual EN/ES bench sheets unlock on the Retail plan'
+                      }
+                    >
                       <input
                         type="checkbox"
-                        checked={bilingualMode}
+                        checked={isBilingualActive}
+                        disabled={!canUseSpanish}
                         onChange={(e) => setBilingualMode(e.target.checked)}
-                        className="accent-amber-500"
+                        className="accent-amber-500 disabled:opacity-40"
                       />
-                      Bilingual EN / ES
+                      Bilingual EN / ES{!canUseSpanish ? ' (Retail+)' : ''}
                     </label>
                   </>
                 )}
@@ -1353,6 +1392,18 @@ export default function LabelsAndBenchPage() {
             {/* TAB 1: FDA ALLERGEN LABELS */}
             {activeTab === 'labels' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                {/* Print-only block if a Free user hits Ctrl+P on the Labels tab */}
+                {!canPrintLabels && (
+                  <div className="hidden print:block col-span-12 p-8 border-2 border-black text-center space-y-2">
+                    <h2 className="text-xl font-black uppercase">
+                      BenchOS FDA Label Preview Mode
+                    </h2>
+                    <p className="text-sm">
+                      Upgrade to the BenchOS Cottage plan ($19/mo) in Settings → Billing &amp; Plan to print clean, watermark-free FDA &amp; Cottage Food labels.
+                    </p>
+                  </div>
+                )}
+
                 {/* Screen-only Label Metadata Form */}
                 <section className="print:hidden lg:col-span-5 bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
                   <div className="flex items-center justify-between gap-2">
@@ -1442,17 +1493,43 @@ export default function LabelsAndBenchPage() {
                         <span className="text-xs font-medium text-stone-300">
                           Thermal Printer Plain Text (Zebra / Dymo / Rollo)
                         </span>
-                        <button
-                          type="button"
-                          onClick={handleCopyThermal}
-                          className="px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-stone-950 cursor-pointer"
-                        >
-                          {copiedId === effectiveSku?.id ? 'Copied!' : 'Copy Text'}
-                        </button>
+                        {canPrintLabels ? (
+                          <button
+                            type="button"
+                            onClick={handleCopyThermal}
+                            className="px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-stone-950 cursor-pointer"
+                          >
+                            {copiedId === effectiveSku?.id
+                              ? 'Copied!'
+                              : 'Copy Text'}
+                          </button>
+                        ) : (
+                          <span className="text-[11px] font-semibold uppercase px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                            Cottage+
+                          </span>
+                        )}
                       </div>
-                      <pre className="p-3 rounded-lg bg-stone-950 border border-stone-800 text-xs font-mono text-stone-300 whitespace-pre-wrap break-words">
-                        {fdaLabel.plainTextThermalBlock}
-                      </pre>
+                      {canPrintLabels ? (
+                        <pre className="p-3 rounded-lg bg-stone-950 border border-stone-800 text-xs font-mono text-stone-300 whitespace-pre-wrap break-words">
+                          {fdaLabel.plainTextThermalBlock}
+                        </pre>
+                      ) : (
+                        <div className="p-3.5 rounded-lg bg-stone-950 border border-stone-800 space-y-2.5">
+                          <p className="text-xs text-stone-400">
+                            Upgrade to{' '}
+                            <span className="text-amber-300 font-semibold">
+                              Cottage ($19/mo)
+                            </span>{' '}
+                            to copy thermal-printer blocks and print clean, watermark-free FDA labels.
+                          </p>
+                          <Link
+                            href="/settings?tab=billing"
+                            className="inline-block px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-stone-950 transition"
+                          >
+                            Upgrade to Cottage
+                          </Link>
+                        </div>
+                      )}
                     </div>
                   )}
                 </section>
@@ -1465,37 +1542,72 @@ export default function LabelsAndBenchPage() {
                     </div>
                   ) : (
                     <>
-                      {/* Printable White Label Card */}
-                      <div className="bg-white text-black rounded-xl p-6 border-2 border-black shadow-lg max-w-lg print:shadow-none print:rounded-none print:max-w-none print:w-[4in]">
-                        <div className="border-b-2 border-black pb-2 mb-3">
-                          <h2 className="text-xl font-black uppercase tracking-tight leading-tight">
-                            {fdaLabel.skuName}
-                          </h2>
-                          <div className="text-xs font-bold tracking-wide mt-1">
-                            {fdaLabel.netWeightStatement}
+                      {/* Printable White Label Card (Watermarked & Non-Printable on Free) */}
+                      <div
+                        className={`relative overflow-hidden bg-white text-black rounded-xl p-6 border-2 border-black shadow-lg max-w-lg ${
+                          canPrintLabels
+                            ? 'print:shadow-none print:rounded-none print:max-w-none print:w-[4in]'
+                            : 'select-none print:hidden'
+                        }`}
+                      >
+                        {!canPrintLabels && (
+                          <div
+                            aria-hidden="true"
+                            className="pointer-events-none select-none absolute inset-0 overflow-hidden flex flex-col justify-around items-center -rotate-[24deg] scale-125 opacity-25"
+                          >
+                            {Array.from({ length: 6 }).map((_, idx) => (
+                              <div
+                                key={idx}
+                                className="whitespace-nowrap text-[11px] font-black tracking-[0.22em] uppercase text-red-700"
+                              >
+                                BENCHOS PREVIEW · UPGRADE TO PRINT · BENCHOS PREVIEW · UPGRADE TO PRINT
+                              </div>
+                            ))}
                           </div>
-                        </div>
+                        )}
 
-                        <p className="text-xs leading-relaxed mb-3">
-                          {fdaLabel.ingredientsStatement}
-                        </p>
+                        <div className="relative z-10">
+                          <div className="border-b-2 border-black pb-2 mb-3">
+                            <h2 className="text-xl font-black uppercase tracking-tight leading-tight">
+                              {fdaLabel.skuName}
+                            </h2>
+                            <div className="text-xs font-bold tracking-wide mt-1">
+                              {fdaLabel.netWeightStatement}
+                            </div>
+                          </div>
 
-                        {fdaLabel.containsStatement && (
-                          <p className="text-xs font-extrabold uppercase tracking-wide border-t border-black pt-2 mb-3">
-                            {fdaLabel.containsStatement}
+                          <p className="text-xs leading-relaxed mb-3">
+                            {fdaLabel.ingredientsStatement}
                           </p>
-                        )}
 
-                        <div className="text-[11px] font-medium border-t border-neutral-400 pt-2">
-                          {fdaLabel.businessFooter}
-                        </div>
+                          {fdaLabel.containsStatement && (
+                            <p className="text-xs font-extrabold uppercase tracking-wide border-t border-black pt-2 mb-3">
+                              {fdaLabel.containsStatement}
+                            </p>
+                          )}
 
-                        {fdaLabel.cottageDisclaimer && (
-                          <div className="text-[10px] italic mt-1.5 text-neutral-700">
-                            {fdaLabel.cottageDisclaimer}
+                          <div className="text-[11px] font-medium border-t border-neutral-400 pt-2">
+                            {fdaLabel.businessFooter}
                           </div>
-                        )}
+
+                          {fdaLabel.cottageDisclaimer && (
+                            <div className="text-[10px] italic mt-1.5 text-neutral-700">
+                              {fdaLabel.cottageDisclaimer}
+                            </div>
+                          )}
+                        </div>
                       </div>
+
+                      {!canPrintLabels && (
+                        <div className="print:hidden">
+                          <UpgradeGate
+                            requiredTier="cottage"
+                            compact
+                            title="Remove Watermark & Print Ready-to-Stick FDA Labels"
+                            description="You’re viewing a live FDA label preview generated from your formula. Upgrade to Cottage to print clean 4-inch labels, copy Zebra/Rollo thermal text, and unlock unlimited formulas and sub-recipes."
+                          />
+                        </div>
+                      )}
 
                       {/* Screen-only Descending Weight Audit Table */}
                       <div className="print:hidden bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-3">
@@ -1573,7 +1685,7 @@ export default function LabelsAndBenchPage() {
                         </div>
                         <h2 className="text-2xl font-black mt-1">
                           {effectiveSku.nameEn}
-                          {bilingualMode && effectiveSku.nameEs
+                          {isBilingualActive && effectiveSku.nameEs
                             ? ` / ${effectiveSku.nameEs}`
                             : ''}
                         </h2>
@@ -1657,7 +1769,8 @@ export default function LabelsAndBenchPage() {
                     {/* Base Dough Scaling Table */}
                     <div>
                       <h3 className="text-sm font-black uppercase tracking-wider mb-2">
-                        1. Base Dough Scaling ({formatWeight(benchSheet.totalBaseDoughG)})
+                        1. Base Dough Scaling (
+                        {formatWeight(benchSheet.totalBaseDoughG)})
                       </h3>
                       <table className="w-full text-sm text-left border-collapse">
                         <thead>
@@ -1666,7 +1779,9 @@ export default function LabelsAndBenchPage() {
                             <th className="py-2 pr-3">Ingredient</th>
                             <th className="py-2 px-3">Stage</th>
                             <th className="py-2 px-3">Zone</th>
-                            <th className="py-2 px-3 text-right">Baker&apos;s %</th>
+                            <th className="py-2 px-3 text-right">
+                              Baker&apos;s %
+                            </th>
                             <th className="py-2 pl-3 text-right">Weight</th>
                           </tr>
                         </thead>
@@ -1676,7 +1791,7 @@ export default function LabelsAndBenchPage() {
                               <td className="py-2.5 text-lg leading-none">☐</td>
                               <td className="py-2.5 pr-3 font-semibold">
                                 {row.nameEn}
-                                {bilingualMode && row.nameEs && (
+                                {isBilingualActive && row.nameEs && (
                                   <span className="block text-xs font-normal text-neutral-600">
                                     {row.nameEs}
                                   </span>
@@ -1725,7 +1840,7 @@ export default function LabelsAndBenchPage() {
                                 </td>
                                 <td className="py-2.5 pr-3 font-semibold">
                                   {row.nameEn}
-                                  {bilingualMode && row.nameEs && (
+                                  {isBilingualActive && row.nameEs && (
                                     <span className="block text-xs font-normal text-neutral-600">
                                       {row.nameEs}
                                     </span>
@@ -1764,6 +1879,15 @@ export default function LabelsAndBenchPage() {
                         ________________
                       </div>
                     </div>
+
+                    {effectiveTier === 'free' && (
+                      <div className="pt-2 border-t border-neutral-300 text-[10px] text-neutral-500 flex items-center justify-between">
+                        <span>Scaled with BenchOS</span>
+                        <span>
+                          Upgrade to Cottage for unlimited formulas &amp; clean FDA labels
+                        </span>
+                      </div>
+                    )}
                   </div>
                 )}
               </section>

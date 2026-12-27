@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import {
   ArrowDown,
   ArrowUp,
@@ -9,6 +10,7 @@ import {
   Droplets,
   Flame,
   FolderOpen,
+  Lock,
   Moon,
   Play,
   Plus,
@@ -32,6 +34,13 @@ import {
 } from '@/lib/math/bakers-math';
 import { calculateDdt } from '@/lib/math/ddt';
 import { createClient } from '@/lib/supabase/client';
+import {
+  getEffectiveTier,
+  getPlanLimits,
+  hasFeatureAccess,
+  type PlanTier,
+} from '@/lib/plans';
+import { UpgradeGate } from '@/components/UpgradeGate';
 import RecipeImportModal, {
   ImportedRecipePayload,
 } from '@/components/RecipeImportModal';
@@ -229,6 +238,7 @@ export default function FormulaBenchPage() {
   const { startTimer } = useDoughTimers();
 
   const [userEmail, setUserEmail] = useState<string | null>(null);
+  const [effectiveTier, setEffectiveTier] = useState<PlanTier>('free');
   const [saving, setSaving] = useState<boolean>(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -274,6 +284,14 @@ export default function FormulaBenchPage() {
   const [benchMode, setBenchMode] = useState<boolean>(false);
   const [showImportModal, setShowImportModal] = useState<boolean>(false);
   const [checkedIds, setCheckedIds] = useState<Record<string, boolean>>({});
+
+  // Plan limits & feature gates
+  const planLimits = getPlanLimits(effectiveTier);
+  const canCustomizeStages = hasFeatureAccess(effectiveTier, 'custom_stages');
+  const hasFiniteFormulaCap = Number.isFinite(planLimits.maxFormulas);
+  const atFormulaLimit =
+    hasFiniteFormulaCap && savedFormulas.length >= planLimits.maxFormulas;
+  const isBlockedNewSave = Boolean(userEmail && !activeFormulaId && atFormulaLimit);
 
   // Load a specific formula's lines & timer stages from Supabase
   const loadFormulaById = useCallback(
@@ -364,15 +382,35 @@ export default function FormulaBenchPage() {
     [supabase, tempUnit]
   );
 
-  // Load all saved formulas for this user
+  // Load bakery subscription tier + all saved formulas for this user
   const fetchSavedFormulas = useCallback(
     async (autoSelectFirst = false) => {
-      const { data: doughs } = await supabase
-        .from('mother_doughs')
-        .select(
-          'id, name_en, target_ddt_f, default_unit_count, default_unit_weight_g, process_steps'
-        )
-        .order('updated_at', { ascending: false });
+      const [{ data: resolvedBakeryId }, { data: doughs }] = await Promise.all([
+        supabase.rpc('ensure_user_bakery', { default_name: 'My Bakery' }),
+        supabase
+          .from('mother_doughs')
+          .select(
+            'id, name_en, target_ddt_f, default_unit_count, default_unit_weight_g, process_steps'
+          )
+          .order('updated_at', { ascending: false }),
+      ]);
+
+      if (resolvedBakeryId) {
+        const { data: bakeryRow } = await supabase
+          .from('bakeries')
+          .select('subscription_tier, subscription_status')
+          .eq('id', String(resolvedBakeryId))
+          .maybeSingle();
+
+        if (bakeryRow) {
+          setEffectiveTier(
+            getEffectiveTier(
+              bakeryRow.subscription_tier,
+              bakeryRow.subscription_status
+            )
+          );
+        }
+      }
 
       const list = (doughs ?? []) as SavedFormulaSummary[];
       setSavedFormulas(list);
@@ -399,6 +437,7 @@ export default function FormulaBenchPage() {
       } else {
         setSavedFormulas([]);
         setActiveFormulaId(null);
+        setEffectiveTier('free');
       }
     });
 
@@ -603,6 +642,7 @@ export default function FormulaBenchPage() {
 
   const handleAddProcessStep = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canCustomizeStages) return;
     const cleanName = newStepName.trim();
     if (!cleanName) return;
     setProcessSteps((prev) => [
@@ -624,12 +664,14 @@ export default function FormulaBenchPage() {
     stepId: string,
     patch: Partial<DoughProcessStep>
   ) => {
+    if (!canCustomizeStages) return;
     setProcessSteps((prev) =>
       prev.map((s) => (s.id === stepId ? { ...s, ...patch } : s))
     );
   };
 
   const handleMoveStep = (stepId: string, direction: 'up' | 'down') => {
+    if (!canCustomizeStages) return;
     setProcessSteps((prev) => {
       const idx = prev.findIndex((s) => s.id === stepId);
       if (idx === -1) return prev;
@@ -643,6 +685,7 @@ export default function FormulaBenchPage() {
   };
 
   const handleRemoveStep = (stepId: string) => {
+    if (!canCustomizeStages) return;
     setProcessSteps((prev) => prev.filter((s) => s.id !== stepId));
   };
 
@@ -666,6 +709,13 @@ export default function FormulaBenchPage() {
       return;
     }
 
+    if (!activeFormulaId && atFormulaLimit) {
+      setSaveError(
+        `Your ${planLimits.label} plan includes up to ${planLimits.maxFormulas} saved formulas. Delete one or upgrade to Cottage ($19/mo) for unlimited formulas.`
+      );
+      return;
+    }
+
     const cleanName = formulaName.trim() || 'Untitled Formula';
     setSaving(true);
     setSaveError(null);
@@ -678,6 +728,21 @@ export default function FormulaBenchPage() {
       );
       if (bakeryErr || !bakeryId) {
         throw new Error(bakeryErr?.message || 'Could not create bakery workspace');
+      }
+
+      // Double-check live count on new formula creation for finite caps
+      if (!activeFormulaId && hasFiniteFormulaCap) {
+        const { count, error: countErr } = await supabase
+          .from('mother_doughs')
+          .select('id', { count: 'exact', head: true })
+          .eq('bakery_id', bakeryId);
+
+        if (countErr) throw new Error(countErr.message);
+        if ((count ?? 0) >= planLimits.maxFormulas) {
+          throw new Error(
+            `Free plan limit reached (${planLimits.maxFormulas} saved formulas). Upgrade to Cottage ($19/mo) in Settings → Billing & Plan for unlimited formulas.`
+          );
+        }
       }
 
       const { data: existingIngs, error: ingFetchErr } = await supabase
@@ -731,21 +796,27 @@ export default function FormulaBenchPage() {
 
       setUnitCount(effectiveUnitCount);
       setUnitWeightG(effectiveUnitWeightG);
-      setProcessSteps(cleanedSteps);
+      if (canCustomizeStages) {
+        setProcessSteps(cleanedSteps);
+      }
 
       let doughId = activeFormulaId;
 
       if (doughId) {
+        const updatePayload: Record<string, unknown> = {
+          name_en: cleanName,
+          target_ddt_f: targetDdtF,
+          default_unit_count: effectiveUnitCount,
+          default_unit_weight_g: effectiveUnitWeightG,
+          updated_at: new Date().toISOString(),
+        };
+        if (canCustomizeStages) {
+          updatePayload.process_steps = cleanedSteps;
+        }
+
         const { error: updErr } = await supabase
           .from('mother_doughs')
-          .update({
-            name_en: cleanName,
-            target_ddt_f: targetDdtF,
-            default_unit_count: effectiveUnitCount,
-            default_unit_weight_g: effectiveUnitWeightG,
-            process_steps: cleanedSteps,
-            updated_at: new Date().toISOString(),
-          })
+          .update(updatePayload)
           .eq('id', doughId);
         if (updErr) throw new Error(updErr.message);
       } else {
@@ -758,7 +829,7 @@ export default function FormulaBenchPage() {
             target_ddt_f: targetDdtF,
             default_unit_count: effectiveUnitCount,
             default_unit_weight_g: effectiveUnitWeightG,
-            process_steps: cleanedSteps,
+            process_steps: canCustomizeStages ? cleanedSteps : [],
             uses_levain: true,
             levain_hydration_pct: 100,
             levain_seed_pct: 20,
@@ -1016,7 +1087,7 @@ export default function FormulaBenchPage() {
     <div className={`min-h-screen overflow-x-hidden pb-28 transition-colors ${bgMain}`}>
       {/* Top Bar */}
       <header
-        className={`sticky top-0 z-20 border-b backdrop-blur ${
+        className={`sticky top-0 z-20 border-b backdrop-blur print:hidden ${
           benchMode ? 'bg-[#0f1115]/95 border-zinc-800' : 'bg-white/90 border-stone-200'
         }`}
       >
@@ -1080,15 +1151,17 @@ export default function FormulaBenchPage() {
 
             <button
               onClick={handleSaveClick}
-              disabled={saving}
-              className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-stone-950 shadow-sm hover:bg-amber-400 disabled:opacity-60 sm:px-3.5"
+              disabled={saving || isBlockedNewSave}
+              className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-stone-950 shadow-sm hover:bg-amber-400 disabled:opacity-50 sm:px-3.5"
             >
               <Sparkles className="h-4 w-4" />
               {saving
                 ? 'Saving...'
-                : userEmail
-                  ? 'Save Formula'
-                  : 'Save Free'}
+                : isBlockedNewSave
+                  ? 'Limit Reached (3/3)'
+                  : userEmail
+                    ? 'Save Formula'
+                    : 'Save Free'}
             </button>
 
             {userEmail && (
@@ -1137,6 +1210,20 @@ export default function FormulaBenchPage() {
                     </option>
                   ))}
                 </select>
+
+                {hasFiniteFormulaCap && (
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[11px] font-bold ${
+                      atFormulaLimit
+                        ? 'border-amber-500/50 bg-amber-500/15 text-amber-500'
+                        : benchMode
+                          ? 'border-zinc-700 bg-zinc-900 text-zinc-400'
+                          : 'border-stone-300 bg-white text-stone-600'
+                    }`}
+                  >
+                    {savedFormulas.length} / {planLimits.maxFormulas} Free
+                  </span>
+                )}
               </div>
 
               <div className="flex shrink-0 items-center gap-2">
@@ -1179,656 +1266,738 @@ export default function FormulaBenchPage() {
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto grid max-w-6xl gap-5 px-3 py-5 sm:gap-6 sm:px-4 sm:py-6 lg:grid-cols-12">
-        {/* LEFT COLUMN: Formula & Scaling (7 cols) */}
-        <section className="min-w-0 space-y-5 sm:space-y-6 lg:col-span-7">
-          {/* Batch Controls */}
-          <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
-            <div className="mb-4 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex min-w-0 flex-1 items-center gap-2">
-                <Scale className="h-5 w-5 shrink-0 text-amber-500" />
-                <input
-                  type="text"
-                  value={formulaName}
-                  onChange={(e) => setFormulaName(e.target.value)}
-                  aria-label="Formula Name"
-                  placeholder="Formula Name"
-                  className={`min-w-0 w-full rounded-lg border px-2.5 py-1.5 text-base font-bold outline-none sm:max-w-xs ${inputCls}`}
-                />
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="whitespace-nowrap rounded-full bg-amber-500/15 px-3 py-1 text-xs font-bold text-amber-500">
-                  True Hydration: {scaled.trueHydrationPct}%
-                </span>
-                <span className={`whitespace-nowrap text-xs font-semibold ${mutedText}`}>
-                  Total: {(scaled.targetBaseDoughG / 1000).toFixed(2)} kg
-                </span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
-              <label className="block min-w-0">
-                <span className={`text-xs font-semibold ${mutedText}`}>Loaves / Units</span>
-                <DecimalInput
-                  integerOnly
-                  min={1}
-                  placeholder="1"
-                  value={unitCount}
-                  onChange={handleUnitCountChange}
-                  ariaLabel="Loaves or Units"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-lg font-bold outline-none ${inputCls}`}
-                />
-              </label>
-
-              <label className="block min-w-0">
-                <span className={`text-xs font-semibold ${mutedText}`}>Unit Weight (g)</span>
-                <DecimalInput
-                  min={1}
-                  placeholder="900"
-                  value={unitWeightG}
-                  onChange={handleUnitWeightChange}
-                  ariaLabel="Unit Weight in grams"
-                  className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-lg font-bold outline-none ${inputCls}`}
-                />
-              </label>
-
-              <div className="col-span-2 flex flex-col justify-end sm:col-span-1">
-                <div
-                  className={`rounded-xl border px-3 py-2 text-center ${
-                    benchMode ? 'border-zinc-700 bg-zinc-900' : 'border-stone-200 bg-stone-50'
-                  }`}
-                >
-                  <div className={`text-[11px] font-semibold uppercase ${mutedText}`}>
-                    Total Flour
-                  </div>
-                  <div className="font-mono text-lg font-bold">
-                    {Math.round(scaled.totalFlourWeightG).toLocaleString()} g
-                  </div>
-                </div>
-              </div>
-            </div>
+      <main className="mx-auto max-w-6xl space-y-5 px-3 py-5 sm:space-y-6 sm:px-4 sm:py-6">
+        {/* Free Tier Formula Limit Gate Banner */}
+        {isBlockedNewSave && (
+          <div className="print:hidden">
+            <UpgradeGate
+              requiredTier="cottage"
+              compact
+              title="You’ve Reached Your 3 Saved Formula Limit"
+              description="You can still use the calculator below or switch to and edit any of your 3 saved formulas. Upgrade to Cottage for unlimited saved formulas, sub-recipes, custom dough timers, and print-ready FDA labels."
+            />
           </div>
+        )}
 
-          {/* Formula Table */}
-          <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
-            <div className="mb-3 space-y-3">
-              <div>
-                <h3 className="text-base font-bold">Formula &amp; Bench Checklist</h3>
-                <p className={`text-xs ${mutedText}`}>
-                  {inputMode === 'pct'
-                    ? 'Tap any row to check off while scaling. Edit % or use ↑/↓ to reorder.'
-                    : 'Enter weights in grams — Baker’s % updates automatically from total flour.'}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <div
-                  className={`flex rounded-lg border p-0.5 text-xs font-semibold ${
-                    benchMode ? 'border-zinc-700 bg-zinc-900' : 'border-stone-200 bg-stone-100'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => handleSwitchInputMode('pct')}
-                    className={`rounded-md px-2.5 py-1 transition ${
-                      inputMode === 'pct' ? 'bg-amber-500 text-stone-950' : mutedText
-                    }`}
-                  >
-                    Baker&apos;s %
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSwitchInputMode('grams')}
-                    className={`rounded-md px-2.5 py-1 transition ${
-                      inputMode === 'grams' ? 'bg-amber-500 text-stone-950' : mutedText
-                    }`}
-                  >
-                    Grams (g)
-                  </button>
-                </div>
-
-                {inputMode === 'pct' && Math.abs(flourSum - 100) > 0.05 && (
-                  <button
-                    type="button"
-                    onClick={handleNormalizeFlours}
-                    className="rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-bold text-stone-950 hover:bg-amber-400"
-                  >
-                    Normalize Flours ({flourSum.toFixed(1)}% → 100%)
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => setShowImportModal(true)}
-                  className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-semibold text-amber-500 hover:bg-amber-500/25 transition"
-                >
-                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                  Import Photo / Link
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowAddIngredient((s) => !s)}
-                  className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
-                    benchMode
-                      ? 'border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800'
-                      : 'border-stone-300 bg-white text-stone-800 hover:bg-stone-50'
-                  }`}
-                >
-                  <Plus className="h-3.5 w-3.5 shrink-0" />
-                  Add Ingredient
-                </button>
-              </div>
-            </div>
-
-            {showAddIngredient && (
-              <form
-                onSubmit={handleAddCustomIngredient}
-                className={`mb-4 grid grid-cols-1 gap-2 rounded-xl border p-3 sm:grid-cols-12 ${
-                  benchMode ? 'border-zinc-700 bg-zinc-900/70' : 'border-stone-200 bg-stone-50'
-                }`}
-              >
-                <input
-                  type="text"
-                  required
-                  placeholder="Ingredient name (e.g., Sharp Cheddar)"
-                  value={newIngName}
-                  onChange={(e) => setNewIngName(e.target.value)}
-                  className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold outline-none sm:col-span-5 ${inputCls}`}
-                />
-                <select
-                  value={newIngRole}
-                  onChange={(e) => setNewIngRole(e.target.value as NewIngredientRole)}
-                  className={`rounded-lg border px-2 py-1.5 text-xs font-semibold outline-none sm:col-span-3 ${inputCls}`}
-                >
-                  <option value="inclusion">Inclusion / Other</option>
-                  <option value="flour">Flour (100% base)</option>
-                  <option value="water">Water / Liquid</option>
-                  <option value="levain">Levain (100% Hyd.)</option>
-                </select>
-                <div className="flex items-center gap-1 sm:col-span-2">
-                  <DecimalInput
-                    min={0}
-                    value={newIngAmount}
-                    onChange={setNewIngAmount}
-                    ariaLabel={
-                      inputMode === 'grams' ? 'New ingredient grams' : 'New ingredient percent'
-                    }
-                    className={`w-full rounded-lg border px-2 py-1.5 text-right font-mono text-xs font-semibold outline-none ${inputCls}`}
+        <div className="grid gap-5 sm:gap-6 lg:grid-cols-12">
+          {/* LEFT COLUMN: Formula & Scaling (7 cols) */}
+          <section className="min-w-0 space-y-5 sm:space-y-6 lg:col-span-7">
+            {/* Batch Controls */}
+            <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
+              <div className="mb-4 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <Scale className="h-5 w-5 shrink-0 text-amber-500" />
+                  <input
+                    type="text"
+                    value={formulaName}
+                    onChange={(e) => setFormulaName(e.target.value)}
+                    aria-label="Formula Name"
+                    placeholder="Formula Name"
+                    className={`min-w-0 w-full rounded-lg border px-2.5 py-1.5 text-base font-bold outline-none sm:max-w-xs ${inputCls}`}
                   />
-                  <span className={`text-xs font-semibold ${mutedText}`}>
-                    {inputMode === 'grams' ? 'g' : '%'}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="whitespace-nowrap rounded-full bg-amber-500/15 px-3 py-1 text-xs font-bold text-amber-500">
+                    True Hydration: {scaled.trueHydrationPct}%
+                  </span>
+                  <span className={`whitespace-nowrap text-xs font-semibold ${mutedText}`}>
+                    Total: {(scaled.targetBaseDoughG / 1000).toFixed(2)} kg
                   </span>
                 </div>
-                <button
-                  type="submit"
-                  className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-stone-950 hover:bg-amber-400 sm:col-span-2"
-                >
-                  Add
-                </button>
-              </form>
-            )}
-
-            <div className="divide-y divide-stone-200/20">
-              {scaled.lines.map((line, idx) => {
-                const isChecked = Boolean(checkedIds[line.ingredientId]);
-                const isFirst = idx === 0;
-                const isLast = idx === scaled.lines.length - 1;
-
-                return (
-                  <div
-                    key={line.ingredientId}
-                    onClick={() => toggleCheck(line.ingredientId)}
-                    className={`flex cursor-pointer flex-col gap-2.5 rounded-xl px-2 transition sm:flex-row sm:items-center sm:justify-between sm:px-3 ${
-                      benchMode ? 'py-3.5 hover:bg-zinc-800/60' : 'py-3 hover:bg-stone-50'
-                    } ${isChecked ? 'opacity-45 line-through' : ''}`}
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5 sm:flex-1 sm:gap-3">
-                      {isChecked ? (
-                        <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-500 sm:h-6 sm:w-6" />
-                      ) : (
-                        <Circle className={`h-5 w-5 shrink-0 sm:h-6 sm:w-6 ${mutedText}`} />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div
-                          className={`break-words leading-snug ${
-                            benchMode ? 'text-lg font-bold' : 'text-sm font-semibold'
-                          }`}
-                        >
-                          {line.nameEn}
-                        </div>
-                        <div className={`text-xs ${mutedText}`}>
-                          {line.isFlour
-                            ? 'Flour'
-                            : line.stage === 'levain'
-                              ? 'Preferment'
-                              : 'Base Mix'}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div
-                      className="flex items-center justify-between gap-2 pl-7 sm:shrink-0 sm:justify-end sm:gap-2.5 sm:pl-0"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <div className="flex items-center gap-0.5">
-                        <button
-                          type="button"
-                          disabled={isFirst}
-                          onClick={() => handleMoveLine(line.ingredientId, 'up')}
-                          title="Move ingredient up"
-                          aria-label={`Move ${line.nameEn} up`}
-                          className={`rounded p-1 transition hover:bg-amber-500/15 hover:text-amber-500 disabled:opacity-25 disabled:hover:bg-transparent ${mutedText}`}
-                        >
-                          <ArrowUp className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isLast}
-                          onClick={() => handleMoveLine(line.ingredientId, 'down')}
-                          title="Move ingredient down"
-                          aria-label={`Move ${line.nameEn} down`}
-                          className={`rounded p-1 transition hover:bg-amber-500/15 hover:text-amber-500 disabled:opacity-25 disabled:hover:bg-transparent ${mutedText}`}
-                        >
-                          <ArrowDown className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-
-                      <div className="flex items-center gap-2 sm:gap-2.5">
-                        {inputMode === 'pct' ? (
-                          <>
-                            <div className="flex items-center gap-1">
-                              <DecimalInput
-                                min={0}
-                                value={line.bakersPct}
-                                onChange={(val) => updatePct(line.ingredientId, val)}
-                                ariaLabel={`${line.nameEn} percent`}
-                                className={`w-16 rounded-lg border px-1.5 py-1 text-right font-mono text-sm font-semibold outline-none sm:w-20 sm:px-2 ${inputCls}`}
-                              />
-                              <span className={`text-xs font-semibold ${mutedText}`}>%</span>
-                            </div>
-
-                            <div
-                              className={`min-w-[4.75rem] whitespace-nowrap text-right font-mono font-bold sm:w-24 ${
-                                benchMode ? 'text-lg text-amber-400 sm:text-xl' : 'text-sm sm:text-base'
-                              }`}
-                            >
-                              {Math.round(line.weightG).toLocaleString()} g
-                            </div>
-                          </>
-                        ) : (
-                          <>
-                            <div
-                              className={`w-14 whitespace-nowrap text-right font-mono text-xs font-semibold sm:w-16 ${mutedText}`}
-                            >
-                              {line.bakersPct.toFixed(1)}%
-                            </div>
-
-                            <div className="flex items-center gap-1">
-                              <DecimalInput
-                                min={0}
-                                value={gramWeightsById[line.ingredientId] ?? 0}
-                                onChange={(val) => updateGrams(line.ingredientId, val)}
-                                ariaLabel={`${line.nameEn} grams`}
-                                className={`w-20 rounded-lg border px-2 py-1 text-right font-mono text-sm font-bold outline-none sm:w-24 ${inputCls}`}
-                              />
-                              <span className={`text-xs font-semibold ${mutedText}`}>g</span>
-                            </div>
-                          </>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveLine(line.ingredientId)}
-                          title="Remove ingredient"
-                          className={`rounded-lg p-1.5 transition hover:bg-red-500/15 hover:text-red-500 ${mutedText}`}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Overnight Levain Build */}
-          {scaled.levainBuild && (
-            <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-base font-bold">
-                  Overnight Levain Build ({scaled.levainBuild.levainHydrationPct}% Hyd.)
-                </h3>
-                <span className={`text-xs font-semibold ${mutedText}`}>
-                  Includes +{scaled.levainBuild.scrapeBufferPct}% scrape buffer
-                </span>
               </div>
-              <div className="grid grid-cols-3 gap-2.5 text-center sm:gap-3">
-                {[
-                  { label: 'Mature Seed', val: scaled.levainBuild.seedG },
-                  { label: 'Fresh Flour', val: scaled.levainBuild.flourG },
-                  { label: 'Water', val: scaled.levainBuild.waterG },
-                ].map((item) => (
+
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
+                <label className="block min-w-0">
+                  <span className={`text-xs font-semibold ${mutedText}`}>Loaves / Units</span>
+                  <DecimalInput
+                    integerOnly
+                    min={1}
+                    placeholder="1"
+                    value={unitCount}
+                    onChange={handleUnitCountChange}
+                    ariaLabel="Loaves or Units"
+                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-lg font-bold outline-none ${inputCls}`}
+                  />
+                </label>
+
+                <label className="block min-w-0">
+                  <span className={`text-xs font-semibold ${mutedText}`}>Unit Weight (g)</span>
+                  <DecimalInput
+                    min={1}
+                    placeholder="900"
+                    value={unitWeightG}
+                    onChange={handleUnitWeightChange}
+                    ariaLabel="Unit Weight in grams"
+                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-lg font-bold outline-none ${inputCls}`}
+                  />
+                </label>
+
+                <div className="col-span-2 flex flex-col justify-end sm:col-span-1">
                   <div
-                    key={item.label}
-                    className={`rounded-xl border p-2.5 sm:p-3 ${
+                    className={`rounded-xl border px-3 py-2 text-center ${
                       benchMode ? 'border-zinc-700 bg-zinc-900' : 'border-stone-200 bg-stone-50'
                     }`}
                   >
-                    <div className={`text-[11px] font-semibold sm:text-xs ${mutedText}`}>
-                      {item.label}
+                    <div className={`text-[11px] font-semibold uppercase ${mutedText}`}>
+                      Total Flour
                     </div>
-                    <div className="mt-1 font-mono text-base font-bold sm:text-lg">
-                      {Math.round(item.val).toLocaleString()} g
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* RIGHT COLUMN: DDT & Dough Process Timers (5 cols) */}
-        <section className="min-w-0 space-y-5 sm:space-y-6 lg:col-span-5">
-          {/* DDT Card */}
-          <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Flame className="h-5 w-5 text-amber-500" />
-                <h2 className="text-base font-bold">
-                  DDT &amp; Water Temp ({ddt.factorCount}-Factor)
-                </h2>
-              </div>
-              <label className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold">
-                <input
-                  type="checkbox"
-                  checked={useLevainTemp}
-                  onChange={(e) => setUseLevainTemp(e.target.checked)}
-                  className="accent-amber-500"
-                />
-                Include Levain
-              </label>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              {[
-                { label: `Target DDT (°${tempUnit})`, val: targetDdt, set: setTargetDdt },
-                { label: `Room Temp (°${tempUnit})`, val: ambientTemp, set: setAmbientTemp },
-                { label: `Flour Temp (°${tempUnit})`, val: flourTemp, set: setFlourTemp },
-                { label: `Mixer Friction (°${tempUnit})`, val: mixerFriction, set: setMixerFriction },
-                { label: `Tap Water (°${tempUnit})`, val: tapWaterTemp, set: setTapWaterTemp },
-                ...(useLevainTemp
-                  ? [{ label: `Levain Temp (°${tempUnit})`, val: levainTemp, set: setLevainTemp }]
-                  : []),
-              ].map((field) => (
-                <label key={field.label} className="block min-w-0">
-                  <span className={`text-xs font-semibold ${mutedText}`}>{field.label}</span>
-                  <DecimalInput
-                    allowNegative
-                    value={field.val}
-                    onChange={field.set}
-                    ariaLabel={field.label}
-                    className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-base font-bold outline-none ${inputCls}`}
-                  />
-                </label>
-              ))}
-            </div>
-
-            {/* Required Water Temp Readout */}
-            <div
-              className={`mt-5 rounded-2xl border p-4 text-center ${
-                ddt.iceSplit.iceNeeded
-                  ? 'border-sky-500/40 bg-sky-500/10'
-                  : 'border-amber-500/40 bg-amber-500/10'
-              }`}
-            >
-              <div className="text-xs font-bold uppercase tracking-wide opacity-80">
-                Required Water Temperature
-              </div>
-              <div className="mt-1 font-mono text-4xl font-extrabold">
-                {ddt.requiredWaterTemp}°{tempUnit}
-              </div>
-              <div className={`mt-1 text-xs ${mutedText}`}>
-                ({ddt.requiredWaterTempF}°F / {ddt.requiredWaterTempC}°C)
-              </div>
-            </div>
-
-            {/* Smart Ice-Water Splitter */}
-            {ddt.iceSplit.iceNeeded ? (
-              <div className="mt-4 rounded-2xl border border-sky-500/40 bg-sky-500/10 p-4">
-                <div className="mb-2 flex items-center gap-2 text-sm font-bold text-sky-400">
-                  <Snowflake className="h-4 w-4 shrink-0" />
-                  Smart Ice-Water Splitter Active ({ddt.iceSplit.icePct}% Ice)
-                </div>
-                <div className="grid grid-cols-2 gap-3 text-center">
-                  <div className="rounded-xl bg-black/20 p-3">
-                    <div className="text-xs font-semibold opacity-75">Ice Weight</div>
-                    <div className="font-mono text-xl font-extrabold text-sky-300">
-                      {Math.round(ddt.iceSplit.iceGrams).toLocaleString()} g
-                    </div>
-                  </div>
-                  <div className="rounded-xl bg-black/20 p-3">
-                    <div className="text-xs font-semibold opacity-75">Tap Water</div>
-                    <div className="font-mono text-xl font-extrabold">
-                      {Math.round(ddt.iceSplit.tapWaterGrams).toLocaleString()} g
+                    <div className="font-mono text-lg font-bold">
+                      {Math.round(scaled.totalFlourWeightG).toLocaleString()} g
                     </div>
                   </div>
                 </div>
-                {ddt.iceSplit.recommendation && (
-                  <p className="mt-2.5 text-xs text-sky-300">
-                    {ddt.iceSplit.recommendation}
-                  </p>
-                )}
               </div>
-            ) : (
-              <div className="mt-4 flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs font-semibold text-emerald-400">
-                <Droplets className="h-4 w-4 shrink-0" />
-                No ice needed — temper {Math.round(totalWaterWeightG).toLocaleString()} g of tap
-                water to {ddt.requiredWaterTemp}°{tempUnit}.
-              </div>
-            )}
-          </div>
+            </div>
 
-          {/* Dough Process & Multi-Stage Timer Card */}
-          <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Timer className="h-5 w-5 text-amber-500" />
+            {/* Formula Table */}
+            <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
+              <div className="mb-3 space-y-3">
                 <div>
-                  <h2 className="text-base font-bold">Dough Process &amp; Timers</h2>
+                  <h3 className="text-base font-bold">Formula &amp; Bench Checklist</h3>
                   <p className={`text-xs ${mutedText}`}>
-                    {processSteps.length > 0
-                      ? `${processSteps.length} stages · Total ${formatTotalMins(totalProcessMins)}`
-                      : 'Custom mix, autolyse, fold, bulk & bake timers'}
+                    {inputMode === 'pct'
+                      ? 'Tap any row to check off while scaling. Edit % or use ↑/↓ to reorder.'
+                      : 'Enter weights in grams — Baker’s % updates automatically from total flour.'}
                   </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 print:hidden">
+                  <div
+                    className={`flex rounded-lg border p-0.5 text-xs font-semibold ${
+                      benchMode ? 'border-zinc-700 bg-zinc-900' : 'border-stone-200 bg-stone-100'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchInputMode('pct')}
+                      className={`rounded-md px-2.5 py-1 transition ${
+                        inputMode === 'pct' ? 'bg-amber-500 text-stone-950' : mutedText
+                      }`}
+                    >
+                      Baker&apos;s %
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchInputMode('grams')}
+                      className={`rounded-md px-2.5 py-1 transition ${
+                        inputMode === 'grams' ? 'bg-amber-500 text-stone-950' : mutedText
+                      }`}
+                    >
+                      Grams (g)
+                    </button>
+                  </div>
+
+                  {inputMode === 'pct' && Math.abs(flourSum - 100) > 0.05 && (
+                    <button
+                      type="button"
+                      onClick={handleNormalizeFlours}
+                      className="rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-bold text-stone-950 hover:bg-amber-400"
+                    >
+                      Normalize Flours ({flourSum.toFixed(1)}% → 100%)
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setShowImportModal(true)}
+                    className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-semibold text-amber-500 hover:bg-amber-500/25 transition"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                    Import Photo / Link
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowAddIngredient((s) => !s)}
+                    className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                      benchMode
+                        ? 'border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800'
+                        : 'border-stone-300 bg-white text-stone-800 hover:bg-stone-50'
+                    }`}
+                  >
+                    <Plus className="h-3.5 w-3.5 shrink-0" />
+                    Add Ingredient
+                  </button>
                 </div>
               </div>
 
-              {processSteps.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    startTimer({
-                      formulaId: activeFormulaId,
-                      formulaName,
-                      steps: processSteps,
-                    })
-                  }
-                  className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-stone-950 shadow-sm hover:bg-amber-400 cursor-pointer"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  Start Timer
-                </button>
-              )}
-            </div>
-
-            {/* Quick Presets + Add Stage */}
-            <div className="mb-3 flex flex-wrap items-center gap-1.5">
-              {(
-                Object.keys(DOUGH_TIMER_PRESETS) as Array<
-                  keyof typeof DOUGH_TIMER_PRESETS
-                >
-              ).map((key) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => handleLoadTimerPreset(key)}
-                  className={`rounded-md border px-2 py-1 text-[11px] font-semibold transition cursor-pointer ${
-                    benchMode
-                      ? 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-amber-500/60'
-                      : 'border-stone-200 bg-stone-100 text-stone-700 hover:bg-stone-200'
+              {showAddIngredient && (
+                <form
+                  onSubmit={handleAddCustomIngredient}
+                  className={`mb-4 grid grid-cols-1 gap-2 rounded-xl border p-3 sm:grid-cols-12 print:hidden ${
+                    benchMode ? 'border-zinc-700 bg-zinc-900/70' : 'border-stone-200 bg-stone-50'
                   }`}
                 >
-                  + {DOUGH_TIMER_PRESETS[key].label}
-                </button>
-              ))}
-
-              <button
-                type="button"
-                onClick={() => setShowAddStep((s) => !s)}
-                className="flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-500 hover:bg-amber-500/20 cursor-pointer"
-              >
-                <Plus className="h-3 w-3" />
-                Add Stage
-              </button>
-            </div>
-
-            {/* Inline Add Stage Form */}
-            {showAddStep && (
-              <form
-                onSubmit={handleAddProcessStep}
-                className={`mb-3 space-y-2 rounded-xl border p-3 ${
-                  benchMode ? 'border-zinc-700 bg-zinc-900/70' : 'border-stone-200 bg-stone-50'
-                }`}
-              >
-                <div className="grid grid-cols-12 gap-2">
                   <input
                     type="text"
                     required
-                    placeholder="Stage (e.g., Autolyse, Fold 1, Steam Bake)"
-                    value={newStepName}
-                    onChange={(e) => setNewStepName(e.target.value)}
-                    className={`col-span-8 rounded-lg border px-2.5 py-1.5 text-xs font-semibold outline-none ${inputCls}`}
+                    placeholder="Ingredient name (e.g., Sharp Cheddar)"
+                    value={newIngName}
+                    onChange={(e) => setNewIngName(e.target.value)}
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold outline-none sm:col-span-5 ${inputCls}`}
                   />
-                  <div className="col-span-4 flex items-center gap-1">
+                  <select
+                    value={newIngRole}
+                    onChange={(e) => setNewIngRole(e.target.value as NewIngredientRole)}
+                    className={`rounded-lg border px-2 py-1.5 text-xs font-semibold outline-none sm:col-span-3 ${inputCls}`}
+                  >
+                    <option value="inclusion">Inclusion / Other</option>
+                    <option value="flour">Flour (100% base)</option>
+                    <option value="water">Water / Liquid</option>
+                    <option value="levain">Levain (100% Hyd.)</option>
+                  </select>
+                  <div className="flex items-center gap-1 sm:col-span-2">
                     <DecimalInput
-                      integerOnly
-                      min={1}
-                      value={newStepMins}
-                      onChange={setNewStepMins}
-                      ariaLabel="Stage minutes"
-                      className={`w-full rounded-lg border px-2 py-1.5 text-right font-mono text-xs font-bold outline-none ${inputCls}`}
+                      min={0}
+                      value={newIngAmount}
+                      onChange={setNewIngAmount}
+                      ariaLabel={
+                        inputMode === 'grams' ? 'New ingredient grams' : 'New ingredient percent'
+                      }
+                      className={`w-full rounded-lg border px-2 py-1.5 text-right font-mono text-xs font-semibold outline-none ${inputCls}`}
                     />
-                    <span className={`text-xs font-semibold ${mutedText}`}>m</span>
+                    <span className={`text-xs font-semibold ${mutedText}`}>
+                      {inputMode === 'grams' ? 'g' : '%'}
+                    </span>
                   </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    placeholder="Optional note (e.g., 78°F target, 500°F steam)"
-                    value={newStepNote}
-                    onChange={(e) => setNewStepNote(e.target.value)}
-                    className={`flex-1 rounded-lg border px-2.5 py-1.5 text-xs outline-none ${inputCls}`}
-                  />
                   <button
                     type="submit"
-                    className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-stone-950 hover:bg-amber-400 cursor-pointer"
+                    className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-stone-950 hover:bg-amber-400 sm:col-span-2"
                   >
                     Add
                   </button>
-                </div>
-              </form>
-            )}
+                </form>
+              )}
 
-            {/* Stage List */}
-            {processSteps.length === 0 ? (
-              <p
-                className={`rounded-xl border border-dashed p-3.5 text-xs ${
-                  benchMode ? 'border-zinc-800 text-zinc-400' : 'border-stone-300 text-stone-500'
-                }`}
-              >
-                Pick a preset above or click <strong>+ Add Stage</strong> to build custom autolyse, mix, fold, proof, and bake timers for <strong>{formulaName}</strong>. Click <strong>Save Formula</strong> to keep them permanently.
-              </p>
-            ) : (
-              <div className="space-y-2">
-                {processSteps.map((step, idx) => (
-                  <div
-                    key={step.id}
-                    className={`rounded-xl border p-2.5 ${
-                      benchMode ? 'border-zinc-800 bg-zinc-900/60' : 'border-stone-200 bg-stone-50'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5">
-                      <div className="flex flex-col">
-                        <button
-                          type="button"
-                          disabled={idx === 0}
-                          onClick={() => handleMoveStep(step.id, 'up')}
-                          aria-label={`Move ${step.name} up`}
-                          className={`rounded p-0.5 hover:text-amber-500 disabled:opacity-25 ${mutedText}`}
-                        >
-                          <ArrowUp className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={idx === processSteps.length - 1}
-                          onClick={() => handleMoveStep(step.id, 'down')}
-                          aria-label={`Move ${step.name} down`}
-                          className={`rounded p-0.5 hover:text-amber-500 disabled:opacity-25 ${mutedText}`}
-                        >
-                          <ArrowDown className="h-3 w-3" />
-                        </button>
+              <div className="divide-y divide-stone-200/20">
+                {scaled.lines.map((line, idx) => {
+                  const isChecked = Boolean(checkedIds[line.ingredientId]);
+                  const isFirst = idx === 0;
+                  const isLast = idx === scaled.lines.length - 1;
+
+                  return (
+                    <div
+                      key={line.ingredientId}
+                      onClick={() => toggleCheck(line.ingredientId)}
+                      className={`flex cursor-pointer flex-col gap-2.5 rounded-xl px-2 transition sm:flex-row sm:items-center sm:justify-between sm:px-3 ${
+                        benchMode ? 'py-3.5 hover:bg-zinc-800/60' : 'py-3 hover:bg-stone-50'
+                      } ${isChecked ? 'opacity-45 line-through' : ''}`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5 sm:flex-1 sm:gap-3">
+                        {isChecked ? (
+                          <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-500 sm:h-6 sm:w-6" />
+                        ) : (
+                          <Circle className={`h-5 w-5 shrink-0 sm:h-6 sm:w-6 ${mutedText}`} />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className={`break-words leading-snug ${
+                              benchMode ? 'text-lg font-bold' : 'text-sm font-semibold'
+                            }`}
+                          >
+                            {line.nameEn}
+                          </div>
+                          <div className={`text-xs ${mutedText}`}>
+                            {line.isFlour
+                              ? 'Flour'
+                              : line.stage === 'levain'
+                                ? 'Preferment'
+                                : 'Base Mix'}
+                          </div>
+                        </div>
                       </div>
 
-                      <input
-                        type="text"
-                        value={step.name}
-                        onChange={(e) =>
-                          handleUpdateStep(step.id, { name: e.target.value })
-                        }
-                        aria-label="Stage name"
-                        className={`min-w-0 flex-1 rounded-md border px-2 py-1 text-xs font-bold outline-none ${inputCls}`}
-                      />
-
-                      <div className="flex shrink-0 items-center gap-1">
-                        <DecimalInput
-                          integerOnly
-                          min={1}
-                          value={step.durationMins}
-                          onChange={(val) =>
-                            handleUpdateStep(step.id, { durationMins: Math.max(1, val) })
-                          }
-                          ariaLabel={`${step.name} duration in minutes`}
-                          className={`w-14 rounded-md border px-1.5 py-1 text-right font-mono text-xs font-bold outline-none ${inputCls}`}
-                        />
-                        <span className={`text-[11px] font-semibold ${mutedText}`}>m</span>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveStep(step.id)}
-                        title="Remove stage"
-                        className={`rounded p-1 hover:bg-red-500/15 hover:text-red-500 ${mutedText}`}
+                      <div
+                        className="flex items-center justify-between gap-2 pl-7 sm:shrink-0 sm:justify-end sm:gap-2.5 sm:pl-0"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
+                        <div className="flex items-center gap-0.5 print:hidden">
+                          <button
+                            type="button"
+                            disabled={isFirst}
+                            onClick={() => handleMoveLine(line.ingredientId, 'up')}
+                            title="Move ingredient up"
+                            aria-label={`Move ${line.nameEn} up`}
+                            className={`rounded p-1 transition hover:bg-amber-500/15 hover:text-amber-500 disabled:opacity-25 disabled:hover:bg-transparent ${mutedText}`}
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isLast}
+                            onClick={() => handleMoveLine(line.ingredientId, 'down')}
+                            title="Move ingredient down"
+                            aria-label={`Move ${line.nameEn} down`}
+                            className={`rounded p-1 transition hover:bg-amber-500/15 hover:text-amber-500 disabled:opacity-25 disabled:hover:bg-transparent ${mutedText}`}
+                          >
+                            <ArrowDown className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
 
-                    <input
-                      type="text"
-                      value={step.note ?? ''}
-                      onChange={(e) =>
-                        handleUpdateStep(step.id, { note: e.target.value })
-                      }
-                      placeholder="Add temp / fold / oven note..."
-                      className={`mt-1.5 w-full rounded-md border px-2 py-1 text-[11px] outline-none ${inputCls}`}
-                    />
-                  </div>
-                ))}
+                        <div className="flex items-center gap-2 sm:gap-2.5">
+                          {inputMode === 'pct' ? (
+                            <>
+                              <div className="flex items-center gap-1">
+                                <DecimalInput
+                                  min={0}
+                                  value={line.bakersPct}
+                                  onChange={(val) => updatePct(line.ingredientId, val)}
+                                  ariaLabel={`${line.nameEn} percent`}
+                                  className={`w-16 rounded-lg border px-1.5 py-1 text-right font-mono text-sm font-semibold outline-none sm:w-20 sm:px-2 ${inputCls}`}
+                                />
+                                <span className={`text-xs font-semibold ${mutedText}`}>%</span>
+                              </div>
+
+                              <div
+                                className={`min-w-[4.75rem] whitespace-nowrap text-right font-mono font-bold sm:w-24 ${
+                                  benchMode ? 'text-lg text-amber-400 sm:text-xl' : 'text-sm sm:text-base'
+                                }`}
+                              >
+                                {Math.round(line.weightG).toLocaleString()} g
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div
+                                className={`w-14 whitespace-nowrap text-right font-mono text-xs font-semibold sm:w-16 ${mutedText}`}
+                              >
+                                {line.bakersPct.toFixed(1)}%
+                              </div>
+
+                              <div className="flex items-center gap-1">
+                                <DecimalInput
+                                  min={0}
+                                  value={gramWeightsById[line.ingredientId] ?? 0}
+                                  onChange={(val) => updateGrams(line.ingredientId, val)}
+                                  ariaLabel={`${line.nameEn} grams`}
+                                  className={`w-20 rounded-lg border px-2 py-1 text-right font-mono text-sm font-bold outline-none sm:w-24 ${inputCls}`}
+                                />
+                                <span className={`text-xs font-semibold ${mutedText}`}>g</span>
+                              </div>
+                            </>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveLine(line.ingredientId)}
+                            title="Remove ingredient"
+                            className={`rounded-lg p-1.5 transition hover:bg-red-500/15 hover:text-red-500 print:hidden ${mutedText}`}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Overnight Levain Build */}
+            {scaled.levainBuild && (
+              <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-base font-bold">
+                    Overnight Levain Build ({scaled.levainBuild.levainHydrationPct}% Hyd.)
+                  </h3>
+                  <span className={`text-xs font-semibold ${mutedText}`}>
+                    Includes +{scaled.levainBuild.scrapeBufferPct}% scrape buffer
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2.5 text-center sm:gap-3">
+                  {[
+                    { label: 'Mature Seed', val: scaled.levainBuild.seedG },
+                    { label: 'Fresh Flour', val: scaled.levainBuild.flourG },
+                    { label: 'Water', val: scaled.levainBuild.waterG },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className={`rounded-xl border p-2.5 sm:p-3 ${
+                        benchMode ? 'border-zinc-700 bg-zinc-900' : 'border-stone-200 bg-stone-50'
+                      }`}
+                    >
+                      <div className={`text-[11px] font-semibold sm:text-xs ${mutedText}`}>
+                        {item.label}
+                      </div>
+                      <div className="mt-1 font-mono text-base font-bold sm:text-lg">
+                        {Math.round(item.val).toLocaleString()} g
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
+          </section>
+
+          {/* RIGHT COLUMN: DDT & Dough Process Timers (5 cols) */}
+          <section className="min-w-0 space-y-5 sm:space-y-6 lg:col-span-5">
+            {/* DDT Card */}
+            <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Flame className="h-5 w-5 text-amber-500" />
+                  <h2 className="text-base font-bold">
+                    DDT &amp; Water Temp ({ddt.factorCount}-Factor)
+                  </h2>
+                </div>
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={useLevainTemp}
+                    onChange={(e) => setUseLevainTemp(e.target.checked)}
+                    className="accent-amber-500"
+                  />
+                  Include Levain
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                {[
+                  { label: `Target DDT (°${tempUnit})`, val: targetDdt, set: setTargetDdt },
+                  { label: `Room Temp (°${tempUnit})`, val: ambientTemp, set: setAmbientTemp },
+                  { label: `Flour Temp (°${tempUnit})`, val: flourTemp, set: setFlourTemp },
+                  { label: `Mixer Friction (°${tempUnit})`, val: mixerFriction, set: setMixerFriction },
+                  { label: `Tap Water (°${tempUnit})`, val: tapWaterTemp, set: setTapWaterTemp },
+                  ...(useLevainTemp
+                    ? [{ label: `Levain Temp (°${tempUnit})`, val: levainTemp, set: setLevainTemp }]
+                    : []),
+                ].map((field) => (
+                  <label key={field.label} className="block min-w-0">
+                    <span className={`text-xs font-semibold ${mutedText}`}>{field.label}</span>
+                    <DecimalInput
+                      allowNegative
+                      value={field.val}
+                      onChange={field.set}
+                      ariaLabel={field.label}
+                      className={`mt-1 w-full rounded-xl border px-3 py-2 font-mono text-base font-bold outline-none ${inputCls}`}
+                    />
+                  </label>
+                ))}
+              </div>
+
+              {/* Required Water Temp Readout */}
+              <div
+                className={`mt-5 rounded-2xl border p-4 text-center ${
+                  ddt.iceSplit.iceNeeded
+                    ? 'border-sky-500/40 bg-sky-500/10'
+                    : 'border-amber-500/40 bg-amber-500/10'
+                }`}
+              >
+                <div className="text-xs font-bold uppercase tracking-wide opacity-80">
+                  Required Water Temperature
+                </div>
+                <div className="mt-1 font-mono text-4xl font-extrabold">
+                  {ddt.requiredWaterTemp}°{tempUnit}
+                </div>
+                <div className={`mt-1 text-xs ${mutedText}`}>
+                  ({ddt.requiredWaterTempF}°F / {ddt.requiredWaterTempC}°C)
+                </div>
+              </div>
+
+              {/* Smart Ice-Water Splitter */}
+              {ddt.iceSplit.iceNeeded ? (
+                <div className="mt-4 rounded-2xl border border-sky-500/40 bg-sky-500/10 p-4">
+                  <div className="mb-2 flex items-center gap-2 text-sm font-bold text-sky-400">
+                    <Snowflake className="h-4 w-4 shrink-0" />
+                    Smart Ice-Water Splitter Active ({ddt.iceSplit.icePct}% Ice)
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 text-center">
+                    <div className="rounded-xl bg-black/20 p-3">
+                      <div className="text-xs font-semibold opacity-75">Ice Weight</div>
+                      <div className="font-mono text-xl font-extrabold text-sky-300">
+                        {Math.round(ddt.iceSplit.iceGrams).toLocaleString()} g
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-black/20 p-3">
+                      <div className="text-xs font-semibold opacity-75">Tap Water</div>
+                      <div className="font-mono text-xl font-extrabold">
+                        {Math.round(ddt.iceSplit.tapWaterGrams).toLocaleString()} g
+                      </div>
+                    </div>
+                  </div>
+                  {ddt.iceSplit.recommendation && (
+                    <p className="mt-2.5 text-xs text-sky-300">
+                      {ddt.iceSplit.recommendation}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="mt-4 flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs font-semibold text-emerald-400">
+                  <Droplets className="h-4 w-4 shrink-0" />
+                  No ice needed — temper {Math.round(totalWaterWeightG).toLocaleString()} g of tap
+                  water to {ddt.requiredWaterTemp}°{tempUnit}.
+                </div>
+              )}
+            </div>
+
+            {/* Dough Process & Multi-Stage Timer Card */}
+            <div className={`rounded-2xl border p-4 shadow-sm sm:p-5 ${cardCls}`}>
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Timer className="h-5 w-5 text-amber-500" />
+                  <div>
+                    <h2 className="text-base font-bold">Dough Process &amp; Timers</h2>
+                    <p className={`text-xs ${mutedText}`}>
+                      {processSteps.length > 0
+                        ? `${processSteps.length} stages · Total ${formatTotalMins(totalProcessMins)}`
+                        : canCustomizeStages
+                          ? 'Custom mix, autolyse, fold, bulk & bake timers'
+                          : 'Basic preset timers (Custom stages on Cottage+)'}
+                    </p>
+                  </div>
+                </div>
+
+                {processSteps.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      startTimer({
+                        formulaId: activeFormulaId,
+                        formulaName,
+                        steps: processSteps,
+                      })
+                    }
+                    className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-stone-950 shadow-sm hover:bg-amber-400 cursor-pointer print:hidden"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Start Timer
+                  </button>
+                )}
+              </div>
+
+              {/* Quick Presets + Add Stage */}
+              <div className="mb-3 flex flex-wrap items-center gap-1.5 print:hidden">
+                {(
+                  Object.keys(DOUGH_TIMER_PRESETS) as Array<
+                    keyof typeof DOUGH_TIMER_PRESETS
+                  >
+                ).map((key) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => handleLoadTimerPreset(key)}
+                    className={`rounded-md border px-2 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                      benchMode
+                        ? 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-amber-500/60'
+                        : 'border-stone-200 bg-stone-100 text-stone-700 hover:bg-stone-200'
+                    }`}
+                  >
+                    + {DOUGH_TIMER_PRESETS[key].label}
+                  </button>
+                ))}
+
+                {canCustomizeStages ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowAddStep((s) => !s)}
+                    className="flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-500 hover:bg-amber-500/20 cursor-pointer"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Add Stage
+                  </button>
+                ) : (
+                  <Link
+                    href="/settings?tab=billing"
+                    className="flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-500 hover:bg-amber-500/20"
+                  >
+                    <Lock className="h-3 w-3" />
+                    Custom Stages · Cottage+
+                  </Link>
+                )}
+              </div>
+
+              {/* Inline Add Stage Form (Cottage+) */}
+              {canCustomizeStages && showAddStep && (
+                <form
+                  onSubmit={handleAddProcessStep}
+                  className={`mb-3 space-y-2 rounded-xl border p-3 print:hidden ${
+                    benchMode ? 'border-zinc-700 bg-zinc-900/70' : 'border-stone-200 bg-stone-50'
+                  }`}
+                >
+                  <div className="grid grid-cols-12 gap-2">
+                    <input
+                      type="text"
+                      required
+                      placeholder="Stage (e.g., Autolyse, Fold 1, Steam Bake)"
+                      value={newStepName}
+                      onChange={(e) => setNewStepName(e.target.value)}
+                      className={`col-span-8 rounded-lg border px-2.5 py-1.5 text-xs font-semibold outline-none ${inputCls}`}
+                    />
+                    <div className="col-span-4 flex items-center gap-1">
+                      <DecimalInput
+                        integerOnly
+                        min={1}
+                        value={newStepMins}
+                        onChange={setNewStepMins}
+                        ariaLabel="Stage minutes"
+                        className={`w-full rounded-lg border px-2 py-1.5 text-right font-mono text-xs font-bold outline-none ${inputCls}`}
+                      />
+                      <span className={`text-xs font-semibold ${mutedText}`}>m</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder="Optional note (e.g., 78°F target, 500°F steam)"
+                      value={newStepNote}
+                      onChange={(e) => setNewStepNote(e.target.value)}
+                      className={`flex-1 rounded-lg border px-2.5 py-1.5 text-xs outline-none ${inputCls}`}
+                    />
+                    <button
+                      type="submit"
+                      className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-stone-950 hover:bg-amber-400 cursor-pointer"
+                    >
+                      Add
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* Stage List */}
+              {processSteps.length === 0 ? (
+                <p
+                  className={`rounded-xl border border-dashed p-3.5 text-xs ${
+                    benchMode ? 'border-zinc-800 text-zinc-400' : 'border-stone-300 text-stone-500'
+                  }`}
+                >
+                  {canCustomizeStages ? (
+                    <>
+                      Pick a preset above or click <strong>+ Add Stage</strong> to build custom autolyse, mix, fold, proof, and bake timers for <strong>{formulaName}</strong>. Click <strong>Save Formula</strong> to keep them permanently.
+                    </>
+                  ) : (
+                    <>
+                      Pick any built-in preset above and hit <strong>Start Timer</strong> to run your bake. Upgrade to{' '}
+                      <Link
+                        href="/settings?tab=billing"
+                        className="font-semibold text-amber-500 underline"
+                      >
+                        Cottage ($19/mo)
+                      </Link>{' '}
+                      to customize and save your own fold, proof, and bake stages per formula.
+                    </>
+                  )}
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {processSteps.map((step, idx) => (
+                    <div
+                      key={step.id}
+                      className={`rounded-xl border p-2.5 ${
+                        benchMode ? 'border-zinc-800 bg-zinc-900/60' : 'border-stone-200 bg-stone-50'
+                      }`}
+                    >
+                      {canCustomizeStages ? (
+                        <>
+                          <div className="flex items-center gap-1.5">
+                            <div className="flex flex-col print:hidden">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => handleMoveStep(step.id, 'up')}
+                                aria-label={`Move ${step.name} up`}
+                                className={`rounded p-0.5 hover:text-amber-500 disabled:opacity-25 ${mutedText}`}
+                              >
+                                <ArrowUp className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === processSteps.length - 1}
+                                onClick={() => handleMoveStep(step.id, 'down')}
+                                aria-label={`Move ${step.name} down`}
+                                className={`rounded p-0.5 hover:text-amber-500 disabled:opacity-25 ${mutedText}`}
+                              >
+                                <ArrowDown className="h-3 w-3" />
+                              </button>
+                            </div>
+
+                            <input
+                              type="text"
+                              value={step.name}
+                              onChange={(e) =>
+                                handleUpdateStep(step.id, { name: e.target.value })
+                              }
+                              aria-label="Stage name"
+                              className={`min-w-0 flex-1 rounded-md border px-2 py-1 text-xs font-bold outline-none ${inputCls}`}
+                            />
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              <DecimalInput
+                                integerOnly
+                                min={1}
+                                value={step.durationMins}
+                                onChange={(val) =>
+                                  handleUpdateStep(step.id, { durationMins: Math.max(1, val) })
+                                }
+                                ariaLabel={`${step.name} duration in minutes`}
+                                className={`w-14 rounded-md border px-1.5 py-1 text-right font-mono text-xs font-bold outline-none ${inputCls}`}
+                              />
+                              <span className={`text-[11px] font-semibold ${mutedText}`}>m</span>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveStep(step.id)}
+                              title="Remove stage"
+                              className={`rounded p-1 hover:bg-red-500/15 hover:text-red-500 print:hidden ${mutedText}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+
+                          <input
+                            type="text"
+                            value={step.note ?? ''}
+                            onChange={(e) =>
+                              handleUpdateStep(step.id, { note: e.target.value })
+                            }
+                            placeholder="Add temp / fold / oven note..."
+                            className={`mt-1.5 w-full rounded-md border px-2 py-1 text-[11px] outline-none ${inputCls}`}
+                          />
+                        </>
+                      ) : (
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold">
+                              {idx + 1}. {step.name}
+                            </div>
+                            {step.note && (
+                              <div className={`mt-0.5 text-[11px] ${mutedText}`}>
+                                {step.note}
+                              </div>
+                            )}
+                          </div>
+                          <span className="shrink-0 font-mono text-xs font-bold text-amber-500">
+                            {step.durationMins}m
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+
+                  {!canCustomizeStages && (
+                    <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] print:hidden">
+                      <span className={benchMode ? 'text-amber-200' : 'text-amber-900'}>
+                        Upgrade to Cottage ($19/mo) to edit, reorder, and save custom stages.
+                      </span>
+                      <Link
+                        href="/settings?tab=billing"
+                        className="shrink-0 font-bold text-amber-500 hover:underline"
+                      >
+                        Upgrade
+                      </Link>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+
+        {effectiveTier === 'free' && (
+          <div className="hidden print:flex items-center justify-between border-t border-stone-300 pt-2 text-[10px] text-stone-500">
+            <span>Scaled with BenchOS</span>
+            <span>Upgrade to Cottage for unlimited formulas &amp; clean FDA labels</span>
           </div>
-        </section>
+        )}
       </main>
 
       <RecipeImportModal

@@ -3,6 +3,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import {
+  getEffectiveTier,
+  hasFeatureAccess,
+  type PlanTier,
+} from '@/lib/plans';
+import { UpgradeGate } from '@/components/UpgradeGate';
+import {
   calculateSkuDoughRequirement,
   scaleMotherDough,
 } from '@/lib/math/bakers-math';
@@ -292,6 +298,7 @@ export default function BakeDayPlannerPage() {
 
   const [bakeryId, setBakeryId] = useState<string | null>(null);
   const [userId, setUserId] = useState<string | null>(null);
+  const [effectiveTier, setEffectiveTier] = useState<PlanTier>('free');
 
   // Master data
   const [ingredients, setIngredients] = useState<IngredientRecord[]>([]);
@@ -342,13 +349,15 @@ export default function BakeDayPlannerPage() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const canUsePlanner = hasFeatureAccess(effectiveTier, 'planner');
+
   useEffect(() => {
     setBakeDate((prev) => prev || new Date().toISOString().slice(0, 10));
   }, []);
 
   // Live Supabase Realtime subscription for multi-tablet bowl checklists
   useEffect(() => {
-    if (!bakeryId || !activeBakeDayId) {
+    if (!bakeryId || !activeBakeDayId || !canUsePlanner) {
       setRealtimeConnected(false);
       return;
     }
@@ -411,7 +420,7 @@ export default function BakeDayPlannerPage() {
       setRealtimeConnected(false);
       supabase.removeChannel(channel);
     };
-  }, [supabase, bakeryId, activeBakeDayId]);
+  }, [supabase, bakeryId, activeBakeDayId, canUsePlanner]);
 
   const loadBakeDayDetails = async (
     activeBakeryId: string,
@@ -511,6 +520,26 @@ export default function BakeDayPlannerPage() {
 
         const activeBakeryId = String(resolvedBakeryId);
         setBakeryId(activeBakeryId);
+
+        // Check plan tier first so Free/Cottage accounts skip heavy planner queries
+        const { data: bakeryRow, error: tierErr } = await supabase
+          .from('bakeries')
+          .select('subscription_tier, subscription_status')
+          .eq('id', activeBakeryId)
+          .maybeSingle();
+
+        if (!active) return;
+        if (tierErr) throw new Error(tierErr.message);
+
+        const tier = getEffectiveTier(
+          bakeryRow?.subscription_tier,
+          bakeryRow?.subscription_status
+        );
+        setEffectiveTier(tier);
+
+        if (!hasFeatureAccess(tier, 'planner')) {
+          return;
+        }
 
         const [
           ingRes,
@@ -806,11 +835,14 @@ export default function BakeDayPlannerPage() {
     }
 
     loadAll();
+    return () => {
+      active = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [supabase]);
 
   const handleLoadOlderBakeDays = async () => {
-    if (!bakeryId || loadingMoreDays) return;
+    if (!bakeryId || !canUsePlanner || loadingMoreDays) return;
     setLoadingMoreDays(true);
     setError(null);
 
@@ -1229,7 +1261,7 @@ export default function BakeDayPlannerPage() {
   };
 
   const handleSaveBakeDay = async () => {
-    if (!bakeryId) return;
+    if (!bakeryId || !canUsePlanner) return;
     setSaving(true);
     setError(null);
     setStatusMsg(null);
@@ -1505,6 +1537,8 @@ export default function BakeDayPlannerPage() {
     bowlIndex: number;
     ingredientLineKey: string;
   }) => {
+    if (!canUsePlanner) return;
+
     const key = makeChecklistKey(
       params.motherDoughId,
       params.branchSkuId,
@@ -1588,7 +1622,7 @@ export default function BakeDayPlannerPage() {
               <h1 className="text-2xl font-bold tracking-tight text-amber-400">
                 BenchOS · Bake Day Planner
               </h1>
-              {activeBakeDayId && (
+              {canUsePlanner && activeBakeDayId && (
                 <span
                   className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
                     realtimeConnected
@@ -1604,37 +1638,40 @@ export default function BakeDayPlannerPage() {
               Schedule retail &amp; wholesale runs, log post-bake actual yields, and check off bowls live across tablets.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {hasUnsaved && (
-              <span className="text-xs text-amber-300">Unsaved changes</span>
-            )}
-            <button
-              type="button"
-              onClick={handleStartNewBakeDay}
-              className="px-3.5 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-sm font-medium text-stone-200 cursor-pointer"
-            >
-              + New Bake Day
-            </button>
-            <button
-              type="button"
-              onClick={handleSaveBakeDay}
-              disabled={loading || saving}
-              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
-            >
-              {saving
-                ? 'Saving...'
-                : activeBakeDayId
-                ? 'Update Bake Day'
-                : 'Save Bake Day'}
-            </button>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="px-3.5 py-2 rounded-lg bg-stone-100 hover:bg-white text-sm font-semibold text-stone-950 cursor-pointer"
-            >
-              Print Plan
-            </button>
-          </div>
+
+          {canUsePlanner && (
+            <div className="flex flex-wrap items-center gap-2">
+              {hasUnsaved && (
+                <span className="text-xs text-amber-300">Unsaved changes</span>
+              )}
+              <button
+                type="button"
+                onClick={handleStartNewBakeDay}
+                className="px-3.5 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-sm font-medium text-stone-200 cursor-pointer"
+              >
+                + New Bake Day
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveBakeDay}
+                disabled={loading || saving}
+                className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
+              >
+                {saving
+                  ? 'Saving...'
+                  : activeBakeDayId
+                  ? 'Update Bake Day'
+                  : 'Save Bake Day'}
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="px-3.5 py-2 rounded-lg bg-stone-100 hover:bg-white text-sm font-semibold text-stone-950 cursor-pointer"
+              >
+                Print Plan
+              </button>
+            </div>
+          )}
         </header>
 
         {error && (
@@ -1651,8 +1688,14 @@ export default function BakeDayPlannerPage() {
 
         {loading ? (
           <div className="p-8 rounded-xl bg-stone-900 border border-stone-800 text-sm text-stone-400">
-            Loading formulas, SKUs, sub-recipes, and saved bake days...
+            Loading bake planner...
           </div>
+        ) : !canUsePlanner ? (
+          <UpgradeGate
+            requiredTier="retail"
+            title="Unlock Bake Day Production Planner & Live Bowl Sync"
+            description="Schedule retail pars and wholesale runs, auto-split mixer bowls with DDT water temps, generate overnight levain & master ingredient pulls, and check off bowls live across shared kitchen tablets. Included on the Retail plan."
+          />
         ) : (
           <>
             {/* Section 1: Bake Day Controls & Shop Temps */}

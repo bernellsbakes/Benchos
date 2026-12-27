@@ -2,6 +2,12 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
+import {
+  getEffectiveTier,
+  getPlanLimits,
+  hasFeatureAccess,
+} from '@/lib/plans';
+import { UpgradeGate } from '@/components/UpgradeGate';
 
 type ActiveTab = 'profile' | 'pin' | 'team' | 'billing';
 type AppLang = 'en' | 'es';
@@ -56,10 +62,10 @@ const PLAN_OPTIONS: {
     price: '$19',
     tagline: 'For home & cottage-law bakers',
     features: [
-      'Unlimited formulas & baker’s % scaling',
+      'Unlimited formulas & sub-recipes',
       'Custom dough process stages & timers',
-      'FDA nutrition & cottage food labels',
-      'Recipe costing & margin calculator',
+      'Print-ready FDA & cottage food labels',
+      'Full recipe costing & margin calculator',
     ],
   },
   {
@@ -71,8 +77,8 @@ const PLAN_OPTIONS: {
     features: [
       'Everything in Cottage',
       'Production planner & live bowl sync',
-      'Manager PIN lock & team roles',
-      'Bench kiosk invites & EN/ES support',
+      'Manager PIN lock & EN/ES support',
+      'Up to 3 team & bench kiosk seats',
     ],
   },
   {
@@ -82,8 +88,8 @@ const PLAN_OPTIONS: {
     tagline: 'For multi-station & wholesale shops',
     features: [
       'Everything in Retail',
-      'Large SKU catalog & sub-recipe search',
       'Unlimited team & bench kiosk seats',
+      'Founding rate locked in + upcoming v2 ops',
       'Priority onboarding & support',
     ],
   },
@@ -170,10 +176,21 @@ export default function SettingsPage() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Read ?billing=success | ?billing=canceled after Stripe redirect
+  // Read ?tab=... and ?billing=success | ?billing=canceled from URL
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const tabParam = params.get('tab');
     const billingParam = params.get('billing');
+
+    if (
+      tabParam === 'profile' ||
+      tabParam === 'pin' ||
+      tabParam === 'team' ||
+      tabParam === 'billing'
+    ) {
+      setActiveTab(tabParam);
+    }
+
     if (billingParam === 'success') {
       setActiveTab('billing');
       setStatusMsg(
@@ -308,12 +325,33 @@ export default function SettingsPage() {
     };
   }, [supabase]);
 
+  // Plan & feature gating calculations
+  const effectiveTier = getEffectiveTier(
+    profile?.subscriptionTier,
+    profile?.subscriptionStatus
+  );
+  const planLimits = getPlanLimits(effectiveTier);
+  const canUsePin = hasFeatureAccess(effectiveTier, 'manager_pin');
+  const canInviteTeam = hasFeatureAccess(effectiveTier, 'team_invites');
+  const canUseSpanish = hasFeatureAccess(effectiveTier, 'spanish_ui');
+
+  const usedSeats = members.length + invites.length;
+  const hasFiniteSeatCap = Number.isFinite(planLimits.maxTeamSeats);
+  const atSeatLimit = hasFiniteSeatCap && usedSeats >= planLimits.maxTeamSeats;
+
+  const isActivePaidPlan = effectiveTier !== 'free';
+
   const handleSaveProfile = async () => {
     if (!bakeryId || !profile) return;
     if (!profile.name.trim()) {
       setError('Bakery name cannot be empty.');
       return;
     }
+
+    const safeLang: AppLang =
+      profile.defaultLanguage === 'es' && !canUseSpanish
+        ? 'en'
+        : profile.defaultLanguage;
 
     setSaving(true);
     setError(null);
@@ -328,7 +366,7 @@ export default function SettingsPage() {
           show_cottage_disclaimer: profile.showCottageDisclaimer,
           cottage_food_disclaimer:
             profile.cottageFoodDisclaimer.trim() || null,
-          default_language: profile.defaultLanguage,
+          default_language: safeLang,
           default_temp_unit: profile.defaultTempUnit,
           default_unit_system: profile.defaultUnitSystem,
           updated_at: new Date().toISOString(),
@@ -348,6 +386,10 @@ export default function SettingsPage() {
 
   const handleSavePin = async () => {
     if (!bakeryId) return;
+    if (!canUsePin) {
+      setError('Manager PIN requires the Retail or Wholesale plan.');
+      return;
+    }
     if (!/^\d{4}$/.test(newPin)) {
       setError('Manager PIN must be exactly 4 digits (0–9).');
       return;
@@ -457,6 +499,17 @@ export default function SettingsPage() {
 
   const handleCreateInvite = async () => {
     if (!bakeryId) return;
+    if (!canInviteTeam) {
+      setError('Team & bench kiosk invites require the Retail or Wholesale plan.');
+      return;
+    }
+    if (atSeatLimit) {
+      setError(
+        `Your ${planLimits.label} plan includes up to ${planLimits.maxTeamSeats} seats (including pending invites). Upgrade to Wholesale for unlimited seats.`
+      );
+      return;
+    }
+
     setSaving(true);
     setError(null);
     setStatusMsg(null);
@@ -578,12 +631,6 @@ export default function SettingsPage() {
     }
   };
 
-  const isActivePaidPlan =
-    profile &&
-    profile.subscriptionTier !== 'free' &&
-    (profile.subscriptionStatus === 'active' ||
-      profile.subscriptionStatus === 'trialing');
-
   return (
     <main className="min-h-screen bg-stone-950 text-stone-100 p-4 md:p-8">
       <div className="max-w-5xl mx-auto space-y-6">
@@ -626,7 +673,7 @@ export default function SettingsPage() {
                   : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
               }`}
             >
-              Manager PIN {hasPinSet ? '🔒' : ''}
+              Manager PIN {hasPinSet ? '🔒' : !canUsePin ? '· Retail' : ''}
             </button>
             <button
               type="button"
@@ -740,7 +787,7 @@ export default function SettingsPage() {
                   Default Language
                 </label>
                 <select
-                  value={profile.defaultLanguage}
+                  value={canUseSpanish ? profile.defaultLanguage : 'en'}
                   onChange={(e) =>
                     setProfile({
                       ...profile,
@@ -750,8 +797,15 @@ export default function SettingsPage() {
                   className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100"
                 >
                   <option value="en">English (EN)</option>
-                  <option value="es">Spanish (ES)</option>
+                  <option value="es" disabled={!canUseSpanish}>
+                    Spanish (ES){!canUseSpanish ? ' — Retail+' : ''}
+                  </option>
                 </select>
+                {!canUseSpanish && (
+                  <p className="mt-1 text-[11px] text-stone-500">
+                    Bilingual EN/ES bench mode unlocks on the Retail plan.
+                  </p>
+                )}
               </div>
 
               <div>
@@ -832,92 +886,121 @@ export default function SettingsPage() {
           </section>
         ) : activeTab === 'pin' ? (
           /* TAB 2: MANAGER PIN LOCK */
-          <section className="bg-stone-900 border border-stone-800 rounded-xl p-6 space-y-5 max-w-xl">
-            <div className="flex items-center justify-between border-b border-stone-800 pb-3">
-              <div>
-                <h2 className="text-lg font-semibold text-stone-100">
-                  Manager PIN Lock
-                </h2>
-                <p className="text-xs text-stone-400">
-                  Protects wages, margins, and daily P&amp;L on shared kitchen tablets.
-                </p>
-              </div>
-              <span
-                className={`text-xs font-semibold px-2.5 py-1 rounded-full border ${
-                  hasPinSet
-                    ? 'bg-emerald-950/70 border-emerald-700 text-emerald-300'
-                    : 'bg-stone-950 border-stone-700 text-stone-400'
-                }`}
-              >
-                {hasPinSet ? 'PIN Active' : 'No PIN Set'}
-              </span>
+          !canUsePin ? (
+            <div className="space-y-4">
+              <UpgradeGate
+                requiredTier="retail"
+                title="Lock Wages & Margins with Manager PIN"
+                description="Protect food costs, staff wages, and P&L numbers on shared kitchen tablets with a 4-digit Manager PIN. Included on the Retail plan."
+              />
+              {hasPinSet && (
+                <div className="max-w-2xl mx-auto flex items-center justify-between rounded-xl bg-stone-900 border border-stone-800 p-4">
+                  <p className="text-xs text-stone-400">
+                    An existing Manager PIN is still active on this bakery. You can remove it anytime.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleRemovePin}
+                    disabled={saving}
+                    className="px-3.5 py-2 rounded-lg bg-red-950/70 hover:bg-red-900 border border-red-800 text-xs font-medium text-red-200 cursor-pointer shrink-0"
+                  >
+                    Remove PIN
+                  </button>
+                </div>
+              )}
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs text-stone-400 mb-1">
-                  {hasPinSet ? 'New 4-Digit PIN' : 'Set 4-Digit PIN'}
-                </label>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={4}
-                  placeholder="••••"
-                  value={newPin}
-                  onChange={(e) => {
-                    const digits = e.target.value.replace(/\D/g, '').slice(0, 4);
-                    setNewPin(digits);
-                  }}
-                  className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-lg tracking-[0.5em] text-center font-mono text-stone-100 focus:outline-none focus:border-amber-500"
-                />
+          ) : (
+            <section className="bg-stone-900 border border-stone-800 rounded-xl p-6 space-y-5 max-w-xl">
+              <div className="flex items-center justify-between border-b border-stone-800 pb-3">
+                <div>
+                  <h2 className="text-lg font-semibold text-stone-100">
+                    Manager PIN Lock
+                  </h2>
+                  <p className="text-xs text-stone-400">
+                    Protects wages, margins, and daily P&amp;L on shared kitchen tablets.
+                  </p>
+                </div>
+                <span
+                  className={`text-xs font-semibold px-2.5 py-1 rounded-full border ${
+                    hasPinSet
+                      ? 'bg-emerald-950/70 border-emerald-700 text-emerald-300'
+                      : 'bg-stone-950 border-stone-700 text-stone-400'
+                  }`}
+                >
+                  {hasPinSet ? 'PIN Active' : 'No PIN Set'}
+                </span>
               </div>
-              <div>
-                <label className="block text-xs text-stone-400 mb-1">
-                  Confirm 4-Digit PIN
-                </label>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={4}
-                  placeholder="••••"
-                  value={confirmPin}
-                  onChange={(e) => {
-                    const digits = e.target.value.replace(/\D/g, '').slice(0, 4);
-                    setConfirmPin(digits);
-                  }}
-                  className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-lg tracking-[0.5em] text-center font-mono text-stone-100 focus:outline-none focus:border-amber-500"
-                />
-              </div>
-            </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-              {hasPinSet ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs text-stone-400 mb-1">
+                    {hasPinSet ? 'New 4-Digit PIN' : 'Set 4-Digit PIN'}
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    placeholder="••••"
+                    value={newPin}
+                    onChange={(e) => {
+                      const digits = e.target.value
+                        .replace(/\D/g, '')
+                        .slice(0, 4);
+                      setNewPin(digits);
+                    }}
+                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-lg tracking-[0.5em] text-center font-mono text-stone-100 focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-stone-400 mb-1">
+                    Confirm 4-Digit PIN
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    placeholder="••••"
+                    value={confirmPin}
+                    onChange={(e) => {
+                      const digits = e.target.value
+                        .replace(/\D/g, '')
+                        .slice(0, 4);
+                      setConfirmPin(digits);
+                    }}
+                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-lg tracking-[0.5em] text-center font-mono text-stone-100 focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                {hasPinSet ? (
+                  <button
+                    type="button"
+                    onClick={handleRemovePin}
+                    disabled={saving}
+                    className="px-3.5 py-2 rounded-lg bg-red-950/70 hover:bg-red-900 border border-red-800 text-xs font-medium text-red-200 cursor-pointer"
+                  >
+                    Remove PIN
+                  </button>
+                ) : (
+                  <div />
+                )}
+
                 <button
                   type="button"
-                  onClick={handleRemovePin}
-                  disabled={saving}
-                  className="px-3.5 py-2 rounded-lg bg-red-950/70 hover:bg-red-900 border border-red-800 text-xs font-medium text-red-200 cursor-pointer"
+                  onClick={handleSavePin}
+                  disabled={saving || newPin.length !== 4}
+                  className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
                 >
-                  Remove PIN
+                  {saving
+                    ? 'Saving...'
+                    : hasPinSet
+                    ? 'Update PIN'
+                    : 'Save Manager PIN'}
                 </button>
-              ) : (
-                <div />
-              )}
-
-              <button
-                type="button"
-                onClick={handleSavePin}
-                disabled={saving || newPin.length !== 4}
-                className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
-              >
-                {saving
-                  ? 'Saving...'
-                  : hasPinSet
-                  ? 'Update PIN'
-                  : 'Save Manager PIN'}
-              </button>
-            </div>
-          </section>
+              </div>
+            </section>
+          )
         ) : activeTab === 'billing' && profile ? (
           /* TAB 4: BILLING & SUBSCRIPTION */
           <div className="space-y-6">
@@ -1043,108 +1126,139 @@ export default function SettingsPage() {
         ) : (
           /* TAB 3: TEAM MEMBERS & INVITES */
           <div className="space-y-6">
-            {/* Invite Generator */}
-            <section className="bg-stone-900 border border-amber-500/40 rounded-xl p-6 space-y-4">
-              <div className="border-b border-stone-800 pb-3">
-                <h2 className="text-lg font-semibold text-amber-400">
-                  Invite Bakers &amp; Bench Kiosks
-                </h2>
-                <p className="text-xs text-stone-400">
-                  Generate a 7-day invite link to text, email, or open directly on a shared kitchen tablet.
-                </p>
-              </div>
+            {/* Invite Generator (Gated to Retail+, capped at 3 seats on Retail) */}
+            {!canInviteTeam ? (
+              <UpgradeGate
+                requiredTier="retail"
+                compact
+                title="Invite Bakers & Shared Kitchen Kiosks"
+                description="Generate 7-day join links for bakers, managers, and shaping-bench iPads. Retail includes up to 3 seats; Wholesale includes unlimited seats."
+              />
+            ) : (
+              <section className="bg-stone-900 border border-amber-500/40 rounded-xl p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-800 pb-3">
+                  <div>
+                    <h2 className="text-lg font-semibold text-amber-400">
+                      Invite Bakers &amp; Bench Kiosks
+                    </h2>
+                    <p className="text-xs text-stone-400">
+                      Generate a 7-day invite link to text, email, or open directly on a shared kitchen tablet.
+                    </p>
+                  </div>
+                  <span
+                    className={`text-xs font-semibold px-2.5 py-1 rounded-full border ${
+                      atSeatLimit
+                        ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                        : 'bg-stone-950 border-stone-700 text-stone-300'
+                    }`}
+                  >
+                    {hasFiniteSeatCap
+                      ? `Seats used: ${usedSeats} / ${planLimits.maxTeamSeats}`
+                      : `Seats used: ${usedSeats} (Unlimited)`}
+                  </span>
+                </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-                <div className="md:col-span-5">
-                  <label className="block text-xs text-stone-400 mb-1">
-                    Baker Name or Kiosk Label (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g., AM Baker or Shaping Bench iPad"
-                    value={inviteLabel}
-                    onChange={(e) => setInviteLabel(e.target.value)}
-                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                {atSeatLimit ? (
+                  <UpgradeGate
+                    requiredTier="wholesale"
+                    compact
+                    title="You’ve Reached Your 3-Seat Retail Limit"
+                    description="Revoke an unused invite below or upgrade to Wholesale for unlimited bakers, managers, and bench kiosk tablets."
                   />
-                </div>
-                <div className="md:col-span-4">
-                  <label className="block text-xs text-stone-400 mb-1">
-                    Assigned Role
-                  </label>
-                  <select
-                    value={inviteRole}
-                    onChange={(e) =>
-                      setInviteRole(normalizeRole(e.target.value))
-                    }
-                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100"
-                  >
-                    <option value="bench_kiosk">Bench Kiosk / Baker</option>
-                    <option value="manager">Manager</option>
-                  </select>
-                </div>
-                <div className="md:col-span-3">
-                  <button
-                    type="button"
-                    onClick={handleCreateInvite}
-                    disabled={saving}
-                    className="w-full py-2 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
-                  >
-                    {saving ? 'Creating...' : '+ Generate Link'}
-                  </button>
-                </div>
-              </div>
-
-              {invites.length > 0 && (
-                <div className="pt-2 space-y-2">
-                  <div className="text-xs uppercase tracking-wider text-stone-400 font-semibold">
-                    Pending Invites ({invites.length})
-                  </div>
-                  <div className="divide-y divide-stone-800 border border-stone-800 rounded-lg bg-stone-950">
-                    {invites.map((inv) => (
-                      <div
-                        key={inv.id}
-                        className="p-3 flex flex-wrap items-center justify-between gap-3"
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                    <div className="md:col-span-5">
+                      <label className="block text-xs text-stone-400 mb-1">
+                        Baker Name or Kiosk Label (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g., AM Baker or Shaping Bench iPad"
+                        value={inviteLabel}
+                        onChange={(e) => setInviteLabel(e.target.value)}
+                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div className="md:col-span-4">
+                      <label className="block text-xs text-stone-400 mb-1">
+                        Assigned Role
+                      </label>
+                      <select
+                        value={inviteRole}
+                        onChange={(e) =>
+                          setInviteRole(normalizeRole(e.target.value))
+                        }
+                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100"
                       >
-                        <div className="flex flex-wrap items-center gap-2.5">
-                          <span className="font-mono text-sm font-bold text-amber-300">
-                            {inv.code}
-                          </span>
-                          <span className="text-[11px] uppercase px-2 py-0.5 rounded bg-stone-800 text-stone-300">
-                            {inv.role.replace('_', ' ')}
-                          </span>
-                          {inv.label && (
-                            <span className="text-xs text-stone-300">
-                              {inv.label}
-                            </span>
-                          )}
-                          <span className="text-xs text-stone-500">
-                            · Expires {formatShortDate(inv.expiresAt)}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleCopyInviteLink(inv.code)}
-                            className="px-3 py-1 rounded bg-stone-800 hover:bg-stone-700 text-xs font-medium text-amber-300 cursor-pointer"
-                          >
-                            {copiedCode === inv.code
-                              ? 'Copied Link!'
-                              : 'Copy Join Link'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRevokeInvite(inv.id)}
-                            className="px-2.5 py-1 rounded bg-stone-900 hover:bg-red-950 border border-stone-800 text-xs text-stone-400 hover:text-red-300 cursor-pointer"
-                          >
-                            Revoke
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                        <option value="bench_kiosk">Bench Kiosk / Baker</option>
+                        <option value="manager">Manager</option>
+                      </select>
+                    </div>
+                    <div className="md:col-span-3">
+                      <button
+                        type="button"
+                        onClick={handleCreateInvite}
+                        disabled={saving}
+                        className="w-full py-2 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
+                      >
+                        {saving ? 'Creating...' : '+ Generate Link'}
+                      </button>
+                    </div>
                   </div>
-                </div>
-              )}
-            </section>
+                )}
+
+                {invites.length > 0 && (
+                  <div className="pt-2 space-y-2">
+                    <div className="text-xs uppercase tracking-wider text-stone-400 font-semibold">
+                      Pending Invites ({invites.length})
+                    </div>
+                    <div className="divide-y divide-stone-800 border border-stone-800 rounded-lg bg-stone-950">
+                      {invites.map((inv) => (
+                        <div
+                          key={inv.id}
+                          className="p-3 flex flex-wrap items-center justify-between gap-3"
+                        >
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <span className="font-mono text-sm font-bold text-amber-300">
+                              {inv.code}
+                            </span>
+                            <span className="text-[11px] uppercase px-2 py-0.5 rounded bg-stone-800 text-stone-300">
+                              {inv.role.replace('_', ' ')}
+                            </span>
+                            {inv.label && (
+                              <span className="text-xs text-stone-300">
+                                {inv.label}
+                              </span>
+                            )}
+                            <span className="text-xs text-stone-500">
+                              · Expires {formatShortDate(inv.expiresAt)}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleCopyInviteLink(inv.code)}
+                              className="px-3 py-1 rounded bg-stone-800 hover:bg-stone-700 text-xs font-medium text-amber-300 cursor-pointer"
+                            >
+                              {copiedCode === inv.code
+                                ? 'Copied Link!'
+                                : 'Copy Join Link'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRevokeInvite(inv.id)}
+                              className="px-2.5 py-1 rounded bg-stone-900 hover:bg-red-950 border border-stone-800 text-xs text-stone-400 hover:text-red-300 cursor-pointer"
+                            >
+                              Revoke
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
 
             {/* Active Team Members */}
             <section className="bg-stone-900 border border-stone-800 rounded-xl p-6 space-y-4">

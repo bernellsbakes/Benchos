@@ -3,6 +3,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import {
+  getEffectiveTier,
+  getPlanLimits,
+  type PlanTier,
+} from '@/lib/plans';
+import { UpgradeGate } from '@/components/UpgradeGate';
+import {
   AdditionCalcMode,
   AdditionStage,
   roundTo,
@@ -143,6 +149,7 @@ export default function SubRecipesPage() {
   const supabase = useMemo(() => createClient(), []);
 
   const [bakeryId, setBakeryId] = useState<string | null>(null);
+  const [effectiveTier, setEffectiveTier] = useState<PlanTier>('free');
   const [activeTab, setActiveTab] = useState<ActiveTab>('builder');
 
   // Master data
@@ -186,6 +193,13 @@ export default function SubRecipesPage() {
   const [showImportModal, setShowImportModal] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Plan limits
+  const planLimits = getPlanLimits(effectiveTier);
+  const hasFiniteSubCap = Number.isFinite(planLimits.maxSubRecipes);
+  const atSubRecipeLimit =
+    hasFiniteSubCap && subRecipes.length >= planLimits.maxSubRecipes;
+  const isBlockedNewSubSave = !editingSubId && atSubRecipeLimit;
 
   const loadSubRecipeIntoEditor = (sub: SubRecipeItem) => {
     setEditingSubId(sub.id);
@@ -242,8 +256,13 @@ export default function SubRecipesPage() {
         const activeBakeryId = String(resolvedBakeryId);
         setBakeryId(activeBakeryId);
 
-        const [ingRes, subRes, subLinesRes, skusRes, addRes] =
+        const [bakeryRes, ingRes, subRes, subLinesRes, skusRes, addRes] =
           await Promise.all([
+            supabase
+              .from('bakeries')
+              .select('subscription_tier, subscription_status')
+              .eq('id', activeBakeryId)
+              .maybeSingle(),
             supabase
               .from('ingredients')
               .select('id, name_en, name_es')
@@ -276,12 +295,22 @@ export default function SubRecipesPage() {
         if (!active) return;
 
         const firstErr =
+          bakeryRes.error ||
           ingRes.error ||
           subRes.error ||
           subLinesRes.error ||
           skusRes.error ||
           addRes.error;
         if (firstErr) throw new Error(firstErr.message);
+
+        if (bakeryRes.data) {
+          setEffectiveTier(
+            getEffectiveTier(
+              bakeryRes.data.subscription_tier,
+              bakeryRes.data.subscription_status
+            )
+          );
+        }
 
         const loadedIngredients: IngredientOption[] = (ingRes.data ?? []).map(
           (r) => ({
@@ -385,6 +414,9 @@ export default function SubRecipesPage() {
     }
 
     loadAll();
+    return () => {
+      active = false;
+    };
   }, [supabase]);
 
   const ingredientsById = useMemo(() => {
@@ -599,6 +631,14 @@ export default function SubRecipesPage() {
 
   const handleSaveSubRecipe = async () => {
     if (!bakeryId) return;
+
+    if (!editingSubId && atSubRecipeLimit) {
+      setError(
+        `Your ${planLimits.label} plan includes up to ${planLimits.maxSubRecipes} sub-recipes. Delete one or upgrade to Cottage ($19/mo) for unlimited sub-recipes.`
+      );
+      return;
+    }
+
     const cleanName = nameEn.trim();
     if (!cleanName) {
       setError('Enter a sub-recipe name before saving.');
@@ -616,6 +656,21 @@ export default function SubRecipesPage() {
     setStatusMsg(null);
 
     try {
+      // Double-check live count on new sub-recipe creation for finite caps
+      if (!editingSubId && hasFiniteSubCap) {
+        const { count, error: countErr } = await supabase
+          .from('sub_recipes')
+          .select('id', { count: 'exact', head: true })
+          .eq('bakery_id', bakeryId);
+
+        if (countErr) throw new Error(countErr.message);
+        if ((count ?? 0) >= planLimits.maxSubRecipes) {
+          throw new Error(
+            `Free plan limit reached (${planLimits.maxSubRecipes} sub-recipes). Upgrade to Cottage ($19/mo) in Settings → Billing & Plan for unlimited sub-recipes.`
+          );
+        }
+      }
+
       const finalYieldG =
         yieldOverrideG > 0
           ? yieldOverrideG
@@ -867,7 +922,8 @@ export default function SubRecipesPage() {
                   : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
               }`}
             >
-              Sub-Recipe Builder ({subRecipes.length})
+              Sub-Recipe Builder ({subRecipes.length}
+              {hasFiniteSubCap ? `/${planLimits.maxSubRecipes}` : ''})
             </button>
             <button
               type="button"
@@ -905,290 +961,318 @@ export default function SubRecipesPage() {
           </div>
         ) : activeTab === 'builder' ? (
           /* TAB 1: SUB-RECIPE BUILDER */
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Saved Sub-Recipes List */}
-            <aside className="lg:col-span-4 bg-stone-900 border border-stone-800 rounded-xl p-4 space-y-3 h-fit">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base font-semibold text-stone-100">
-                  Saved Sub-Recipes
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => resetNewSubRecipe()}
-                  className="px-3 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-stone-950 cursor-pointer"
-                >
-                  + New
-                </button>
-              </div>
+          <div className="space-y-5">
+            {isBlockedNewSubSave && (
+              <UpgradeGate
+                requiredTier="cottage"
+                compact
+                title={`You’ve Reached Your ${planLimits.maxSubRecipes} Sub-Recipe Limit`}
+                description="You can still edit your existing sub-recipes or attach them to SKUs. Upgrade to Cottage for unlimited sub-recipes, formulas, custom dough stages, and print-ready FDA labels."
+              />
+            )}
 
-              {subRecipes.length === 0 ? (
-                <p className="text-xs text-stone-400 py-2">
-                  No sub-recipes yet. Create almond frangipane, cinnamon schmear, pastry cream, or soaked fruit.
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  {subRecipes.map((sub) => {
-                    const isSelected = editingSubId === sub.id;
-                    return (
-                      <button
-                        key={sub.id}
-                        type="button"
-                        onClick={() => loadSubRecipeIntoEditor(sub)}
-                        className={`w-full text-left p-3 rounded-lg border transition cursor-pointer ${
-                          isSelected
-                            ? 'bg-amber-500/15 border-amber-500'
-                            : 'bg-stone-950 border-stone-800 hover:border-stone-700'
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Saved Sub-Recipes List */}
+              <aside className="lg:col-span-4 bg-stone-900 border border-stone-800 rounded-xl p-4 space-y-3 h-fit">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-base font-semibold text-stone-100">
+                      Saved Sub-Recipes
+                    </h2>
+                    {hasFiniteSubCap && (
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[11px] font-bold ${
+                          atSubRecipeLimit
+                            ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                            : 'border-stone-700 bg-stone-950 text-stone-400'
                         }`}
                       >
-                        <div className="font-medium text-sm text-stone-100">
-                          {sub.nameEn}
-                        </div>
-                        <div className="text-xs text-stone-400 mt-0.5">
-                          Yield {sub.yieldWeightG}g ·{' '}
-                          {sub.prepOffsetDays > 0
-                            ? `Prep Day -${sub.prepOffsetDays}`
-                            : 'Bake Day'}{' '}
-                          · {sub.lines.length} ingredients
-                        </div>
+                        {subRecipes.length} / {planLimits.maxSubRecipes} Free
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => resetNewSubRecipe()}
+                    className="px-3 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-stone-950 cursor-pointer"
+                  >
+                    + New
+                  </button>
+                </div>
+
+                {subRecipes.length === 0 ? (
+                  <p className="text-xs text-stone-400 py-2">
+                    No sub-recipes yet. Create almond frangipane, cinnamon schmear, pastry cream, or soaked fruit.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {subRecipes.map((sub) => {
+                      const isSelected = editingSubId === sub.id;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          onClick={() => loadSubRecipeIntoEditor(sub)}
+                          className={`w-full text-left p-3 rounded-lg border transition cursor-pointer ${
+                            isSelected
+                              ? 'bg-amber-500/15 border-amber-500'
+                              : 'bg-stone-950 border-stone-800 hover:border-stone-700'
+                          }`}
+                        >
+                          <div className="font-medium text-sm text-stone-100">
+                            {sub.nameEn}
+                          </div>
+                          <div className="text-xs text-stone-400 mt-0.5">
+                            Yield {sub.yieldWeightG}g ·{' '}
+                            {sub.prepOffsetDays > 0
+                              ? `Prep Day -${sub.prepOffsetDays}`
+                              : 'Bake Day'}{' '}
+                            · {sub.lines.length} ingredients
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </aside>
+
+              {/* Editor */}
+              <section className="lg:col-span-8 bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 pb-3">
+                  <h2 className="text-lg font-semibold text-stone-100">
+                    {editingSubId ? 'Edit Sub-Recipe' : 'Create Sub-Recipe'}
+                  </h2>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowImportModal(true)}
+                      className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs font-semibold text-amber-300 cursor-pointer"
+                    >
+                      Import Photo / Link
+                    </button>
+                    {editingSubId && (
+                      <button
+                        type="button"
+                        onClick={handleDeleteSubRecipe}
+                        disabled={saving}
+                        className="px-3 py-1.5 rounded-lg bg-red-950/70 hover:bg-red-900 border border-red-800 text-xs font-medium text-red-200 cursor-pointer"
+                      >
+                        Delete
                       </button>
-                    );
-                  })}
-                </div>
-              )}
-            </aside>
-
-            {/* Editor */}
-            <section className="lg:col-span-8 bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 pb-3">
-                <h2 className="text-lg font-semibold text-stone-100">
-                  {editingSubId ? 'Edit Sub-Recipe' : 'Create Sub-Recipe'}
-                </h2>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowImportModal(true)}
-                    className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs font-semibold text-amber-300 cursor-pointer"
-                  >
-                    Import Photo / Link
-                  </button>
-                  {editingSubId && (
+                    )}
                     <button
                       type="button"
-                      onClick={handleDeleteSubRecipe}
-                      disabled={saving}
-                      className="px-3 py-1.5 rounded-lg bg-red-950/70 hover:bg-red-900 border border-red-800 text-xs font-medium text-red-200 cursor-pointer"
+                      onClick={handleSaveSubRecipe}
+                      disabled={saving || isBlockedNewSubSave}
+                      className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
                     >
-                      Delete
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleSaveSubRecipe}
-                    disabled={saving}
-                    className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
-                  >
-                    {saving ? 'Saving...' : 'Save Sub-Recipe'}
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs text-stone-400 mb-1">
-                    Sub-Recipe Name (EN)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g., Almond Frangipane"
-                    value={nameEn}
-                    onChange={(e) => setNameEn(e.target.value)}
-                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-stone-400 mb-1">
-                    Spanish Name (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g., Crema de almendras"
-                    value={nameEs}
-                    onChange={(e) => setNameEs(e.target.value)}
-                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs text-stone-400 mb-1">
-                    Prep Lead Time (Days Before Bake)
-                  </label>
-                  <DecimalInput
-                    integerOnly
-                    suffix="days"
-                    value={prepOffsetDays}
-                    onChange={setPrepOffsetDays}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-stone-400 mb-1">
-                    Final Yield Weight (0 = Auto-sum {computedLineSumG}g)
-                  </label>
-                  <DecimalInput
-                    suffix="g"
-                    value={yieldOverrideG}
-                    onChange={setYieldOverrideG}
-                  />
-                </div>
-              </div>
-
-              {/* Ingredient Lines */}
-              <div className="space-y-3 pt-2 border-t border-stone-800">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-stone-200">
-                    Ingredients (Total: {computedLineSumG}g · Yield:{' '}
-                    {effectiveYieldG}g)
-                  </h3>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowCustomIngForm((prev) => !prev);
-                        setError(null);
-                      }}
-                      className="px-3 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs font-medium text-amber-300 cursor-pointer"
-                    >
-                      {showCustomIngForm ? 'Cancel Custom' : '+ Custom Ingredient'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleAddLine}
-                      className="px-3 py-1 rounded bg-stone-800 hover:bg-stone-700 text-xs font-medium text-stone-200 cursor-pointer"
-                    >
-                      + Add Ingredient
+                      {saving
+                        ? 'Saving...'
+                        : isBlockedNewSubSave
+                          ? `Limit Reached (${planLimits.maxSubRecipes}/${planLimits.maxSubRecipes})`
+                          : 'Save Sub-Recipe'}
                     </button>
                   </div>
                 </div>
 
-                {/* Inline Custom Ingredient Creator */}
-                {showCustomIngForm && (
-                  <form
-                    onSubmit={handleCreateCustomIngredient}
-                    className="rounded-lg bg-stone-950 border border-amber-500/40 p-3.5 space-y-3"
-                  >
-                    <div className="text-xs font-semibold text-amber-400">
-                      Create New Bakery Ingredient &amp; Add to Sub-Recipe
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-                      <div className="sm:col-span-5">
-                        <label className="block text-[11px] text-stone-400 mb-1">
-                          Ingredient Name (EN)
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="e.g., Almond Flour, Brown Sugar"
-                          value={customIngNameEn}
-                          onChange={(e) => setCustomIngNameEn(e.target.value)}
-                          className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
-                        />
-                      </div>
-                      <div className="sm:col-span-3">
-                        <label className="block text-[11px] text-stone-400 mb-1">
-                          Spanish (Opt.)
-                        </label>
-                        <input
-                          type="text"
-                          placeholder="e.g., Harina de almendra"
-                          value={customIngNameEs}
-                          onChange={(e) => setCustomIngNameEs(e.target.value)}
-                          className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
-                        />
-                      </div>
-                      <div className="sm:col-span-2">
-                        <label className="block text-[11px] text-stone-400 mb-1">
-                          Weight
-                        </label>
-                        <DecimalInput
-                          suffix="g"
-                          value={customIngWeightG}
-                          onChange={setCustomIngWeightG}
-                        />
-                      </div>
-                      <div className="sm:col-span-2">
-                        <button
-                          type="submit"
-                          disabled={creatingCustomIng}
-                          className="w-full py-1.5 px-3 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-semibold text-stone-950 cursor-pointer"
-                        >
-                          {creatingCustomIng ? 'Adding...' : 'Create & Add'}
-                        </button>
-                      </div>
-                    </div>
-                  </form>
-                )}
-
-                <div className="space-y-2">
-                  {lines.map((line) => (
-                    <div
-                      key={line.tempId}
-                      className="grid grid-cols-12 gap-2 items-center"
-                    >
-                      <div className="col-span-7">
-                        <select
-                          value={line.ingredientId}
-                          onChange={(e) =>
-                            setLines((prev) =>
-                              prev.map((l) =>
-                                l.tempId === line.tempId
-                                  ? { ...l, ingredientId: e.target.value }
-                                  : l
-                              )
-                            )
-                          }
-                          className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                        >
-                          {ingredients.map((ing) => (
-                            <option key={ing.id} value={ing.id}>
-                              {ing.nameEn}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="col-span-3">
-                        <DecimalInput
-                          suffix="g"
-                          value={line.weightG}
-                          onChange={(val) =>
-                            setLines((prev) =>
-                              prev.map((l) =>
-                                l.tempId === line.tempId
-                                  ? { ...l, weightG: val }
-                                  : l
-                              )
-                            )
-                          }
-                        />
-                      </div>
-                      <div className="col-span-2 text-right">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setLines((prev) =>
-                              prev.filter((l) => l.tempId !== line.tempId)
-                            )
-                          }
-                          className="px-2.5 py-1.5 rounded bg-stone-950 hover:bg-red-950 border border-stone-800 text-xs text-stone-400 hover:text-red-300 cursor-pointer"
-                        >
-                          Remove
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs text-stone-400 mb-1">
+                      Sub-Recipe Name (EN)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g., Almond Frangipane"
+                      value={nameEn}
+                      onChange={(e) => setNameEn(e.target.value)}
+                      className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-stone-400 mb-1">
+                      Spanish Name (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g., Crema de almendras"
+                      value={nameEs}
+                      onChange={(e) => setNameEs(e.target.value)}
+                      className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
                 </div>
-              </div>
-            </section>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs text-stone-400 mb-1">
+                      Prep Lead Time (Days Before Bake)
+                    </label>
+                    <DecimalInput
+                      integerOnly
+                      suffix="days"
+                      value={prepOffsetDays}
+                      onChange={setPrepOffsetDays}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-stone-400 mb-1">
+                      Final Yield Weight (0 = Auto-sum {computedLineSumG}g)
+                    </label>
+                    <DecimalInput
+                      suffix="g"
+                      value={yieldOverrideG}
+                      onChange={setYieldOverrideG}
+                    />
+                  </div>
+                </div>
+
+                {/* Ingredient Lines */}
+                <div className="space-y-3 pt-2 border-t border-stone-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-stone-200">
+                      Ingredients (Total: {computedLineSumG}g · Yield:{' '}
+                      {effectiveYieldG}g)
+                    </h3>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowCustomIngForm((prev) => !prev);
+                          setError(null);
+                        }}
+                        className="px-3 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs font-medium text-amber-300 cursor-pointer"
+                      >
+                        {showCustomIngForm ? 'Cancel Custom' : '+ Custom Ingredient'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleAddLine}
+                        className="px-3 py-1 rounded bg-stone-800 hover:bg-stone-700 text-xs font-medium text-stone-200 cursor-pointer"
+                      >
+                        + Add Ingredient
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Inline Custom Ingredient Creator */}
+                  {showCustomIngForm && (
+                    <form
+                      onSubmit={handleCreateCustomIngredient}
+                      className="rounded-lg bg-stone-950 border border-amber-500/40 p-3.5 space-y-3"
+                    >
+                      <div className="text-xs font-semibold text-amber-400">
+                        Create New Bakery Ingredient &amp; Add to Sub-Recipe
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                        <div className="sm:col-span-5">
+                          <label className="block text-[11px] text-stone-400 mb-1">
+                            Ingredient Name (EN)
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            placeholder="e.g., Almond Flour, Brown Sugar"
+                            value={customIngNameEn}
+                            onChange={(e) => setCustomIngNameEn(e.target.value)}
+                            className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                          />
+                        </div>
+                        <div className="sm:col-span-3">
+                          <label className="block text-[11px] text-stone-400 mb-1">
+                            Spanish (Opt.)
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="e.g., Harina de almendra"
+                            value={customIngNameEs}
+                            onChange={(e) => setCustomIngNameEs(e.target.value)}
+                            className="w-full rounded-md bg-stone-900 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                          />
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label className="block text-[11px] text-stone-400 mb-1">
+                            Weight
+                          </label>
+                          <DecimalInput
+                            suffix="g"
+                            value={customIngWeightG}
+                            onChange={setCustomIngWeightG}
+                          />
+                        </div>
+                        <div className="sm:col-span-2">
+                          <button
+                            type="submit"
+                            disabled={creatingCustomIng}
+                            className="w-full py-1.5 px-3 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-semibold text-stone-950 cursor-pointer"
+                          >
+                            {creatingCustomIng ? 'Adding...' : 'Create & Add'}
+                          </button>
+                        </div>
+                      </div>
+                    </form>
+                  )}
+
+                  <div className="space-y-2">
+                    {lines.map((line) => (
+                      <div
+                        key={line.tempId}
+                        className="grid grid-cols-12 gap-2 items-center"
+                      >
+                        <div className="col-span-7">
+                          <select
+                            value={line.ingredientId}
+                            onChange={(e) =>
+                              setLines((prev) =>
+                                prev.map((l) =>
+                                  l.tempId === line.tempId
+                                    ? { ...l, ingredientId: e.target.value }
+                                    : l
+                                )
+                              )
+                            }
+                            className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                          >
+                            {ingredients.map((ing) => (
+                              <option key={ing.id} value={ing.id}>
+                                {ing.nameEn}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="col-span-3">
+                          <DecimalInput
+                            suffix="g"
+                            value={line.weightG}
+                            onChange={(val) =>
+                              setLines((prev) =>
+                                prev.map((l) =>
+                                  l.tempId === line.tempId
+                                    ? { ...l, weightG: val }
+                                    : l
+                                )
+                              )
+                            }
+                          />
+                        </div>
+                        <div className="col-span-2 text-right">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLines((prev) =>
+                                prev.filter((l) => l.tempId !== line.tempId)
+                              )
+                            }
+                            className="px-2.5 py-1.5 rounded bg-stone-950 hover:bg-red-950 border border-stone-800 text-xs text-stone-400 hover:text-red-300 cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </section>
+            </div>
           </div>
         ) : (
           /* TAB 2: ATTACH TO SKUS (WITH SEARCH FILTER) */
