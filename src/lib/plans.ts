@@ -5,6 +5,9 @@ export type GatedFeature =
   | 'unlimited_sub_recipes'
   | 'printable_labels'
   | 'custom_stages'
+  | 'costing'
+  | 'operations'
+  | 'printable_checklists'
   | 'planner'
   | 'manager_pin'
   | 'team_invites'
@@ -63,6 +66,9 @@ export const FEATURE_MIN_TIER: Record<GatedFeature, PlanTier> = {
   unlimited_sub_recipes: 'cottage',
   printable_labels: 'cottage',
   custom_stages: 'cottage',
+  costing: 'cottage',
+  operations: 'retail',
+  printable_checklists: 'retail',
   planner: 'retail',
   manager_pin: 'retail',
   team_invites: 'retail',

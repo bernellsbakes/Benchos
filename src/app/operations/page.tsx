@@ -1,13 +1,14 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import {
   getEffectiveTier,
-  hasTierAccess,
+  hasFeatureAccess,
   type PlanTier,
 } from '@/lib/plans';
-import { UpgradeGate } from '@/components/UpgradeGate';
+import { UpgradeModal } from '@/components/UpgradeModal';
 
 type ActiveTab = 'shift_notes' | 'equipment' | 'checklists';
 type EquipmentType = 'mixer' | 'oven' | 'rack';
@@ -67,7 +68,8 @@ const DEFAULT_CHECKLIST_TEMPLATES: Record<
     key: 'am_baker',
     label: 'AM Baker · Opening & Bake',
     roleBadge: 'Baker',
-    subtitle: 'Pre-dawn oven firing, levain check, bake-off, and wholesale packout',
+    subtitle:
+      'Pre-dawn oven firing, levain check, bake-off, and wholesale packout',
     tasks: [
       {
         id: 'am_1',
@@ -115,7 +117,8 @@ const DEFAULT_CHECKLIST_TEMPLATES: Record<
     key: 'pm_baker',
     label: 'PM Baker · Mix, Levain & Closing',
     roleBadge: 'Baker',
-    subtitle: 'Dough mixing, Day -1 sub-recipe prep, levain feed, and bench sanitation',
+    subtitle:
+      'Dough mixing, Day -1 sub-recipe prep, levain feed, and bench sanitation',
     tasks: [
       {
         id: 'pm_1',
@@ -163,7 +166,8 @@ const DEFAULT_CHECKLIST_TEMPLATES: Record<
     key: 'foh_cafe',
     label: 'FOH / Café · Open & Close',
     roleBadge: 'FOH',
-    subtitle: 'Retail display setup, fresh & frozen case restock, and register closeout',
+    subtitle:
+      'Retail display setup, fresh & frozen case restock, and register closeout',
     tasks: [
       {
         id: 'foh_1',
@@ -206,7 +210,8 @@ const DEFAULT_CHECKLIST_TEMPLATES: Record<
     key: 'manager_audit',
     label: 'Manager · Daily Audit & Sign-Off',
     roleBadge: 'Manager',
-    subtitle: 'Food safety, inventory pars, wholesale accuracy, and daily P&L review',
+    subtitle:
+      'Food safety, inventory pars, wholesale accuracy, and daily P&L review',
     tasks: [
       {
         id: 'mgr_1',
@@ -417,10 +422,12 @@ function DecimalInput({
 
 export default function OperationsPage() {
   const supabase = useMemo(() => createClient(), []);
+  const router = useRouter();
 
   const [bakeryId, setBakeryId] = useState<string | null>(null);
   const [bakeryName, setBakeryName] = useState<string>('My Bakery');
   const [effectiveTier, setEffectiveTier] = useState<PlanTier>('free');
+  const [showUpgradeModal, setShowUpgradeModal] = useState<boolean>(false);
   const [userId, setUserId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('shift_notes');
 
@@ -485,7 +492,22 @@ export default function OperationsPage() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const canUseChecklists = hasTierAccess(effectiveTier, 'retail');
+  const canUseOperations = hasFeatureAccess(effectiveTier, 'operations');
+
+  const interceptLockedInteraction = (e: React.SyntheticEvent) => {
+    if (loading || canUseOperations) return;
+    const target = e.target as HTMLElement | null;
+    const interactive = target?.closest(
+      'input, select, textarea, button, label'
+    );
+    if (!interactive) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (interactive instanceof HTMLElement) {
+      interactive.blur();
+    }
+    setShowUpgradeModal(true);
+  };
 
   useEffect(() => {
     setChecklistDate((prev) => prev || new Date().toISOString().slice(0, 10));
@@ -507,6 +529,10 @@ export default function OperationsPage() {
   };
 
   const resetNewEquipment = (type: EquipmentType = 'mixer') => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     setEditingEquipId(null);
     setEquipName('');
     setEquipType(type);
@@ -529,21 +555,30 @@ export default function OperationsPage() {
       setError(null);
 
       try {
-        const [{ data: userData }, { data: resolvedBakeryId, error: bakeryErr }] =
-          await Promise.all([
-            supabase.auth.getUser(),
-            supabase.rpc('ensure_user_bakery', { default_name: 'My Bakery' }),
-          ]);
-
+        const { data: userData } = await supabase.auth.getUser();
         if (!active) return;
 
         const currentUser = userData.user;
-        setUserId(currentUser?.id ?? null);
+        if (!currentUser) {
+          router.replace('/login?next=/operations');
+          return;
+        }
+        setUserId(currentUser.id);
+
+        const { data: resolvedBakeryId, error: bakeryErr } = await supabase.rpc(
+          'ensure_user_bakery',
+          { default_name: 'My Bakery' }
+        );
+
+        if (!active) return;
 
         if (bakeryErr || !resolvedBakeryId) {
+          if (bakeryErr?.message?.toLowerCase().includes('not authenticated')) {
+            router.replace('/login?next=/operations');
+            return;
+          }
           throw new Error(
-            bakeryErr?.message ||
-              'Could not load your bakery workspace. Please sign in at /login.'
+            bakeryErr?.message || 'Could not load your bakery workspace.'
           );
         }
 
@@ -574,14 +609,12 @@ export default function OperationsPage() {
               .eq('resolved', false)
               .order('pinned', { ascending: false })
               .order('created_at', { ascending: false }),
-            currentUser?.id
-              ? supabase
-                  .from('bakery_members')
-                  .select('display_name')
-                  .eq('bakery_id', activeBakeryId)
-                  .eq('user_id', currentUser.id)
-                  .maybeSingle()
-              : Promise.resolve({ data: null, error: null }),
+            supabase
+              .from('bakery_members')
+              .select('display_name')
+              .eq('bakery_id', activeBakeryId)
+              .eq('user_id', currentUser.id)
+              .maybeSingle(),
           ]);
 
         if (!active) return;
@@ -600,7 +633,6 @@ export default function OperationsPage() {
           );
         }
 
-        // Load customized checklists from localStorage if present
         const savedChecklists = readSavedChecklists(activeBakeryId);
         setChecklistTasksByKey({
           am_baker:
@@ -619,7 +651,7 @@ export default function OperationsPage() {
 
         const defaultName =
           memberRes.data?.display_name?.trim() ||
-          currentUser?.email?.split('@')[0] ||
+          currentUser.email?.split('@')[0] ||
           'Head Baker';
         setAuthorName(defaultName);
 
@@ -677,9 +709,13 @@ export default function OperationsPage() {
     return () => {
       active = false;
     };
-  }, [supabase]);
+  }, [supabase, router]);
 
   const loadResolvedPage = async (offset: number) => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     if (!bakeryId || loadingResolved) return;
     setLoadingResolved(true);
     setError(null);
@@ -721,6 +757,10 @@ export default function OperationsPage() {
   };
 
   const handleToggleShowResolved = (checked: boolean) => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     setShowResolvedNotes(checked);
     if (checked && !resolvedLoaded) {
       loadResolvedPage(0);
@@ -767,6 +807,10 @@ export default function OperationsPage() {
   }, [currentChecklistTasks]);
 
   const updateCurrentTasks = (nextTasks: ChecklistTask[]) => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     setChecklistTasksByKey((prev) => {
       const next = { ...prev, [selectedTemplate]: nextTasks };
       if (bakeryId) {
@@ -778,6 +822,10 @@ export default function OperationsPage() {
 
   const handleAddChecklistTask = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     const cleanText = newTaskText.trim();
     if (!cleanText) return;
     const defaultSection =
@@ -796,6 +844,10 @@ export default function OperationsPage() {
     taskId: string,
     patch: Partial<ChecklistTask>
   ) => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     updateCurrentTasks(
       currentChecklistTasks.map((t) =>
         t.id === taskId ? { ...t, ...patch } : t
@@ -807,6 +859,10 @@ export default function OperationsPage() {
     taskId: string,
     direction: 'up' | 'down'
   ) => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     const idx = currentChecklistTasks.findIndex((t) => t.id === taskId);
     if (idx === -1) return;
     const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
@@ -818,10 +874,18 @@ export default function OperationsPage() {
   };
 
   const handleRemoveChecklistTask = (taskId: string) => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     updateCurrentTasks(currentChecklistTasks.filter((t) => t.id !== taskId));
   };
 
   const handleResetTemplate = () => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     if (
       !window.confirm(
         `Reset "${activeTemplateMeta.label}" back to its default tasks?`
@@ -835,10 +899,26 @@ export default function OperationsPage() {
   };
 
   const handleToggleScreenCheck = (taskId: string) => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     setCheckedTaskIds((prev) => ({ ...prev, [taskId]: !prev[taskId] }));
   };
 
+  const handlePrintChecklist = () => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
+    window.print();
+  };
+
   const handlePostNote = async () => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     if (!bakeryId) return;
     const trimmedMsg = noteMessage.trim();
     if (!trimmedMsg) {
@@ -896,6 +976,10 @@ export default function OperationsPage() {
     note: ShiftNote,
     patch: Partial<Pick<ShiftNote, 'pinned' | 'resolved'>>
   ) => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     if (!bakeryId) return;
     setError(null);
 
@@ -943,6 +1027,10 @@ export default function OperationsPage() {
   };
 
   const handleDeleteNote = async (note: ShiftNote) => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     if (!bakeryId) return;
     if (!window.confirm('Delete this shift note permanently?')) return;
     setError(null);
@@ -967,6 +1055,10 @@ export default function OperationsPage() {
   };
 
   const handleSaveEquipment = async () => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     if (!bakeryId) return;
     const trimmedName = equipName.trim();
     if (!trimmedName) {
@@ -1125,6 +1217,10 @@ export default function OperationsPage() {
   };
 
   const handleDeleteEquipment = async () => {
+    if (!canUseOperations) {
+      setShowUpgradeModal(true);
+      return;
+    }
     if (!bakeryId || !editingEquipId) return;
     if (!window.confirm('Delete this equipment profile?')) return;
 
@@ -1221,7 +1317,7 @@ export default function OperationsPage() {
                   : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
               }`}
             >
-              Printable Checklists {!canUseChecklists ? '· Retail' : ''}
+              Printable Checklists
             </button>
           </div>
         </header>
@@ -1242,892 +1338,922 @@ export default function OperationsPage() {
           <div className="p-8 rounded-xl bg-stone-900 border border-stone-800 text-sm text-stone-400">
             Loading shift notes, equipment profiles, and checklists...
           </div>
-        ) : activeTab === 'shift_notes' ? (
-          /* TAB 1: SHIFT HANDOFF NOTES */
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Composer */}
-            <section className="lg:col-span-5 bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4 h-fit">
-              <h2 className="text-lg font-semibold text-stone-100">
-                Post Shift Handoff Note
-              </h2>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-stone-400 mb-1">
-                    Posted By
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="Your name"
-                    value={authorName}
-                    onChange={(e) => setAuthorName(e.target.value)}
-                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-stone-400 mb-1">
-                    Priority
-                  </label>
-                  <select
-                    value={notePriority}
-                    onChange={(e) =>
-                      setNotePriority(normalizePriority(e.target.value))
-                    }
-                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
-                  >
-                    <option value="info">Info</option>
-                    <option value="warning">Warning</option>
-                    <option value="urgent">Urgent</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs text-stone-400 mb-1">
-                  Bench Note
-                </label>
-                <textarea
-                  rows={4}
-                  placeholder="e.g., Levain was fed 30 mins early — check peak around 3:30 AM. Deck 2 steam solenoid sticking slightly."
-                  value={noteMessage}
-                  onChange={(e) => setNoteMessage(e.target.value)}
-                  className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
-                />
-              </div>
-
-              <div className="flex items-center justify-between gap-3">
-                <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={notePinned}
-                    onChange={(e) => setNotePinned(e.target.checked)}
-                    className="accent-amber-500"
-                  />
-                  Pin to top of board
-                </label>
-                <button
-                  type="button"
-                  onClick={handlePostNote}
-                  disabled={saving}
-                  className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
-                >
-                  {saving ? 'Posting...' : 'Post Note'}
-                </button>
-              </div>
-            </section>
-
-            {/* Shift Board */}
-            <section className="lg:col-span-7 space-y-4">
-              <div className="bg-stone-900 border border-stone-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs text-stone-400">Priority:</span>
-                  {(['all', 'urgent', 'warning', 'info'] as const).map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      onClick={() => setPriorityFilter(p)}
-                      className={`px-2.5 py-1 rounded-md text-xs font-medium capitalize transition cursor-pointer ${
-                        priorityFilter === p
-                          ? 'bg-amber-500 text-stone-950'
-                          : 'bg-stone-950 border border-stone-800 text-stone-300 hover:border-stone-700'
-                      }`}
-                    >
-                      {p}
-                    </button>
-                  ))}
-                </div>
-
-                <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={showResolvedNotes}
-                    onChange={(e) =>
-                      handleToggleShowResolved(e.target.checked)
-                    }
-                    className="accent-amber-500"
-                  />
-                  Show resolved notes
-                </label>
-              </div>
-
-              {visibleNotes.length === 0 && !loadingResolved ? (
-                <div className="p-8 rounded-xl bg-stone-900 border border-stone-800 text-sm text-stone-400 text-center">
-                  No shift notes match this filter.
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {visibleNotes.map((note) => (
-                    <article
-                      key={note.id}
-                      className={`rounded-xl border p-4 space-y-2.5 transition ${
-                        note.resolved
-                          ? 'bg-stone-900/50 border-stone-800/70 opacity-65'
-                          : note.pinned
-                          ? 'bg-stone-900 border-amber-500/50'
-                          : 'bg-stone-900 border-stone-800'
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className={`text-[11px] uppercase tracking-wider font-bold px-2 py-0.5 rounded border ${priorityBadgeClass(
-                              note.priority
-                            )}`}
-                          >
-                            {note.priority}
-                          </span>
-                          {note.pinned && (
-                            <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/40">
-                              Pinned
-                            </span>
-                          )}
-                          {note.resolved && (
-                            <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800">
-                              Resolved
-                            </span>
-                          )}
-                          <span className="text-xs font-medium text-stone-300">
-                            {note.authorName}
-                          </span>
-                          <span className="text-xs text-stone-500">
-                            · {formatTimestamp(note.createdAt)}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleUpdateNoteFlag(note, {
-                                pinned: !note.pinned,
-                              })
-                            }
-                            className="px-2 py-1 rounded bg-stone-800 hover:bg-stone-700 text-xs text-stone-200 cursor-pointer"
-                          >
-                            {note.pinned ? 'Unpin' : 'Pin'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleUpdateNoteFlag(note, {
-                                resolved: !note.resolved,
-                              })
-                            }
-                            className="px-2 py-1 rounded bg-stone-800 hover:bg-stone-700 text-xs text-stone-200 cursor-pointer"
-                          >
-                            {note.resolved ? 'Reopen' : 'Resolve'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteNote(note)}
-                            className="px-2 py-1 rounded bg-stone-950 hover:bg-red-950 text-xs text-stone-400 hover:text-red-300 border border-stone-800 cursor-pointer"
-                          >
-                            Delete
-                          </button>
-                        </div>
-                      </div>
-
-                      <p
-                        className={`text-sm whitespace-pre-wrap leading-relaxed ${
-                          note.resolved
-                            ? 'line-through text-stone-400'
-                            : 'text-stone-100'
-                        }`}
-                      >
-                        {note.message}
-                      </p>
-                    </article>
-                  ))}
-
-                  {showResolvedNotes && loadingResolved && (
-                    <div className="p-4 text-center text-xs text-stone-400">
-                      Loading resolved notes...
-                    </div>
-                  )}
-
-                  {showResolvedNotes && hasMoreResolved && !loadingResolved && (
-                    <div className="pt-1 text-center">
-                      <button
-                        type="button"
-                        onClick={() => loadResolvedPage(resolvedNotes.length)}
-                        className="px-4 py-2 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-700 text-xs font-medium text-stone-200 cursor-pointer"
-                      >
-                        Load Older Resolved Notes
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </section>
-          </div>
-        ) : activeTab === 'equipment' ? (
-          /* TAB 2: EQUIPMENT PROFILES */
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Sidebar: Saved Equipment */}
-            <aside className="lg:col-span-4 bg-stone-900 border border-stone-800 rounded-xl p-4 space-y-3 h-fit">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base font-semibold text-stone-100">
-                  Saved Equipment
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => resetNewEquipment('mixer')}
-                  className="px-3 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-stone-950 cursor-pointer"
-                >
-                  + New
-                </button>
-              </div>
-
-              {equipment.length === 0 ? (
-                <p className="text-xs text-stone-400 py-2">
-                  No equipment profiles yet. Add your spiral mixer, deck oven, or speed racks to sync capacity with the Bake Day Planner.
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  {equipment.map((item) => {
-                    const isSelected = editingEquipId === item.id;
-                    let summary = '';
-                    if (item.equipmentType === 'mixer') {
-                      summary = `Max ${item.maxBowlCapacityKg ?? 0} kg · Friction ${
-                        item.defaultFrictionFactorF ?? 0
-                      }°F`;
-                    } else if (item.equipmentType === 'oven') {
-                      const totalCap =
-                        (item.deckCount ?? 0) * (item.unitsPerDeck ?? 0);
-                      summary = `${item.deckCount ?? 0} decks × ${
-                        item.unitsPerDeck ?? 0
-                      } (${totalCap}/load) · ${item.bakeCycleMins ?? 0} min`;
-                    } else {
-                      summary = `${item.pansPerRack ?? 0} sheet pans / rack`;
-                    }
-
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => loadEquipIntoEditor(item)}
-                        className={`w-full text-left p-3 rounded-lg border transition cursor-pointer ${
-                          isSelected
-                            ? 'bg-amber-500/15 border-amber-500'
-                            : 'bg-stone-950 border-stone-800 hover:border-stone-700'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-sm text-stone-100">
-                            {item.name}
-                          </span>
-                          <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-stone-800 text-stone-300">
-                            {item.equipmentType}
-                          </span>
-                        </div>
-                        <div className="text-xs text-stone-400 mt-1">
-                          {summary}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </aside>
-
-            {/* Equipment Editor */}
-            <section className="lg:col-span-8 bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 pb-3">
-                <h2 className="text-lg font-semibold text-stone-100">
-                  {editingEquipId
-                    ? 'Edit Equipment Profile'
-                    : 'Create Equipment Profile'}
-                </h2>
-                <div className="flex items-center gap-2">
-                  {editingEquipId && (
-                    <button
-                      type="button"
-                      onClick={handleDeleteEquipment}
-                      disabled={saving}
-                      className="px-3 py-1.5 rounded-lg bg-red-950/70 hover:bg-red-900 border border-red-800 text-xs font-medium text-red-200 cursor-pointer"
-                    >
-                      Delete
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleSaveEquipment}
-                    disabled={saving}
-                    className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
-                  >
-                    {saving ? 'Saving...' : 'Save Equipment'}
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs text-stone-400 mb-1">
-                    Equipment Name
-                  </label>
-                  <input
-                    type="text"
-                    placeholder={
-                      equipType === 'mixer'
-                        ? 'e.g., 50 kg Spiral Mixer'
-                        : equipType === 'oven'
-                        ? 'e.g., 3-Deck Stone Hearth Oven'
-                        : 'e.g., Full-Size 20-Pan Speed Rack'
-                    }
-                    value={equipName}
-                    onChange={(e) => setEquipName(e.target.value)}
-                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-stone-400 mb-1">
-                    Equipment Type
-                  </label>
-                  <select
-                    value={equipType}
-                    onChange={(e) =>
-                      setEquipType(normalizeEquipmentType(e.target.value))
-                    }
-                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
-                  >
-                    <option value="mixer">Mixer (Bowl Capacity &amp; Friction)</option>
-                    <option value="oven">Oven (Decks &amp; Bake Cycle)</option>
-                    <option value="rack">Rack (Pan Capacity)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="rounded-lg bg-stone-950 border border-stone-800 p-4 space-y-4">
-                <div className="text-xs uppercase tracking-wider font-semibold text-amber-400">
-                  {formatEquipmentTypeLabel(equipType)} Specs
-                </div>
-
-                {equipType === 'mixer' && (
-                  <>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                      <div>
-                        <label className="block text-xs text-stone-400 mb-1">
-                          Max Bowl Capacity
-                        </label>
-                        <DecimalInput
-                          min={1}
-                          suffix="kg"
-                          value={maxBowlCapacityKg}
-                          onChange={setMaxBowlCapacityKg}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-stone-400 mb-1">
-                          Min Fill Warning
-                        </label>
-                        <DecimalInput
-                          suffix="%"
-                          value={minFillWarningPct}
-                          onChange={setMinFillWarningPct}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-stone-400 mb-1">
-                          Default Friction Factor
-                        </label>
-                        <DecimalInput
-                          suffix="°F"
-                          value={defaultFrictionFactorF}
-                          onChange={setDefaultFrictionFactorF}
-                        />
-                      </div>
-                    </div>
-                    <p className="text-xs text-stone-400">
-                      Minimum recommended batch:{' '}
-                      <span className="font-mono text-stone-200">
-                        {((maxBowlCapacityKg * minFillWarningPct) / 100).toFixed(
-                          1
-                        )}{' '}
-                        kg
-                      </span>{' '}
-                      · Automatically available in the Bake Day Planner mixer selector.
-                    </p>
-                  </>
-                )}
-
-                {equipType === 'oven' && (
-                  <>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                      <div>
-                        <label className="block text-xs text-stone-400 mb-1">
-                          Deck / Rack Count
-                        </label>
-                        <DecimalInput
-                          integerOnly
-                          min={1}
-                          value={deckCount}
-                          onChange={setDeckCount}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-stone-400 mb-1">
-                          Units / Pans per Deck
-                        </label>
-                        <DecimalInput
-                          integerOnly
-                          min={1}
-                          value={unitsPerDeck}
-                          onChange={setUnitsPerDeck}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-stone-400 mb-1">
-                          Avg. Bake Cycle
-                        </label>
-                        <DecimalInput
-                          integerOnly
-                          min={1}
-                          suffix="min"
-                          value={bakeCycleMins}
-                          onChange={setBakeCycleMins}
-                        />
-                      </div>
-                    </div>
-                    <p className="text-xs text-stone-400">
-                      Total capacity per oven load:{' '}
-                      <span className="font-mono text-amber-300 font-semibold">
-                        {deckCount * unitsPerDeck} units/pans
-                      </span>{' '}
-                      · Est. throughput:{' '}
-                      <span className="font-mono text-stone-200">
-                        {bakeCycleMins > 0
-                          ? Math.round(
-                              (deckCount * unitsPerDeck * 60) / bakeCycleMins
-                            )
-                          : 0}
-                        /hr
-                      </span>
-                    </p>
-                  </>
-                )}
-
-                {equipType === 'rack' && (
-                  <div className="max-w-xs">
-                    <label className="block text-xs text-stone-400 mb-1">
-                      Sheet Pans per Rack
-                    </label>
-                    <DecimalInput
-                      integerOnly
-                      min={1}
-                      suffix="pans"
-                      value={pansPerRack}
-                      onChange={setPansPerRack}
-                    />
-                  </div>
-                )}
-              </div>
-            </section>
-          </div>
-        ) : !canUseChecklists ? (
-          /* TAB 3: PRINTABLE CHECKLISTS (GATED TO RETAIL+) */
-          <UpgradeGate
-            requiredTier="retail"
-            title="Unlock Printable Manager & Baker Shift Checklists"
-            description="Customize and print daily AM Baker, PM Closing, FOH/Café, and Manager Audit clipboard sheets—complete with cooler temp logs, active shift handoff notes, and sign-off strips. Included on the Retail plan."
-          />
         ) : (
-          /* TAB 3: PRINTABLE MANAGER & BAKER CHECKLISTS */
-          <div className="space-y-6">
-            {/* Screen-Only Controls */}
-            <section className="print:hidden bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 pb-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  {TEMPLATE_KEYS.map((key) => {
-                    const tpl = DEFAULT_CHECKLIST_TEMPLATES[key];
-                    const active = selectedTemplate === key;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        onClick={() => {
-                          setSelectedTemplate(key);
-                          setCheckedTaskIds({});
-                          setStatusMsg(null);
-                        }}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                          active
-                            ? 'bg-amber-500 text-stone-950'
-                            : 'bg-stone-950 border border-stone-800 text-stone-300 hover:border-stone-700'
-                        }`}
-                      >
-                        {tpl.label}
-                      </button>
-                    );
-                  })}
-                </div>
+          <div
+            onMouseDownCapture={interceptLockedInteraction}
+            onClickCapture={interceptLockedInteraction}
+            onFocusCapture={interceptLockedInteraction}
+            onKeyDownCapture={interceptLockedInteraction}
+          >
+            {activeTab === 'shift_notes' ? (
+              /* TAB 1: SHIFT HANDOFF NOTES */
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                {/* Composer */}
+                <section className="lg:col-span-5 bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4 h-fit">
+                  <h2 className="text-lg font-semibold text-stone-100">
+                    Post Shift Handoff Note
+                  </h2>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setIsEditingTasks((prev) => !prev)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
-                      isEditingTasks
-                        ? 'bg-amber-500/20 border-amber-500/60 text-amber-300'
-                        : 'bg-stone-800 hover:bg-stone-700 border-stone-700 text-stone-200'
-                    }`}
-                  >
-                    {isEditingTasks ? 'Done Customizing' : 'Customize Tasks'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => window.print()}
-                    className="px-4 py-1.5 rounded-lg bg-stone-100 hover:bg-white text-xs font-bold text-stone-950 transition cursor-pointer"
-                  >
-                    Print Checklist
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-                <div className="sm:col-span-3">
-                  <label className="block text-xs text-stone-400 mb-1">
-                    Shift Date
-                  </label>
-                  <input
-                    type="date"
-                    value={checklistDate}
-                    onChange={(e) => setChecklistDate(e.target.value)}
-                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
-                  />
-                </div>
-                <div className="sm:col-span-4">
-                  <label className="block text-xs text-stone-400 mb-1">
-                    Assigned Baker / Manager (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="Leave blank to hand-write on clipboard"
-                    value={checklistAssignedTo}
-                    onChange={(e) => setChecklistAssignedTo(e.target.value)}
-                    className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-                <div className="sm:col-span-5 flex flex-wrap items-center gap-4 pb-1.5">
-                  <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={includeTempLogOnPrint}
-                      onChange={(e) =>
-                        setIncludeTempLogOnPrint(e.target.checked)
-                      }
-                      className="accent-amber-500"
-                    />
-                    Include Temp Log Strip
-                  </label>
-                  <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={includeShiftNotesOnPrint}
-                      onChange={(e) =>
-                        setIncludeShiftNotesOnPrint(e.target.checked)
-                      }
-                      className="accent-amber-500"
-                    />
-                    Include Active Shift Notes ({activeNotes.length})
-                  </label>
-                </div>
-              </div>
-
-              {/* Screen-Only Task Customizer */}
-              {isEditingTasks && (
-                <div className="pt-4 border-t border-stone-800 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs font-semibold uppercase tracking-wider text-amber-400">
-                      Edit Tasks for {activeTemplateMeta.label}
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-stone-400 mb-1">
+                        Posted By
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Your name"
+                        value={authorName}
+                        onChange={(e) => setAuthorName(e.target.value)}
+                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                      />
                     </div>
+                    <div>
+                      <label className="block text-xs text-stone-400 mb-1">
+                        Priority
+                      </label>
+                      <select
+                        value={notePriority}
+                        onChange={(e) =>
+                          setNotePriority(normalizePriority(e.target.value))
+                        }
+                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                      >
+                        <option value="info">Info</option>
+                        <option value="warning">Warning</option>
+                        <option value="urgent">Urgent</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-stone-400 mb-1">
+                      Bench Note
+                    </label>
+                    <textarea
+                      rows={4}
+                      placeholder="e.g., Levain was fed 30 mins early — check peak around 3:30 AM. Deck 2 steam solenoid sticking slightly."
+                      value={noteMessage}
+                      onChange={(e) => setNoteMessage(e.target.value)}
+                      className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-2 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3">
+                    <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={notePinned}
+                        onChange={(e) => setNotePinned(e.target.checked)}
+                        className="accent-amber-500"
+                      />
+                      Pin to top of board
+                    </label>
                     <button
                       type="button"
-                      onClick={handleResetTemplate}
-                      className="px-2.5 py-1 rounded bg-stone-950 hover:bg-stone-800 border border-stone-700 text-[11px] text-stone-300 cursor-pointer"
+                      onClick={handlePostNote}
+                      disabled={saving}
+                      className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
                     >
-                      Reset to Default Template
+                      {saving ? 'Posting...' : 'Post Note'}
+                    </button>
+                  </div>
+                </section>
+
+                {/* Shift Board */}
+                <section className="lg:col-span-7 space-y-4">
+                  <div className="bg-stone-900 border border-stone-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-stone-400">Priority:</span>
+                      {(['all', 'urgent', 'warning', 'info'] as const).map(
+                        (p) => (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => setPriorityFilter(p)}
+                            className={`px-2.5 py-1 rounded-md text-xs font-medium capitalize transition cursor-pointer ${
+                              priorityFilter === p
+                                ? 'bg-amber-500 text-stone-950'
+                                : 'bg-stone-950 border border-stone-800 text-stone-300 hover:border-stone-700'
+                            }`}
+                          >
+                            {p}
+                          </button>
+                        )
+                      )}
+                    </div>
+
+                    <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={showResolvedNotes}
+                        onChange={(e) =>
+                          handleToggleShowResolved(e.target.checked)
+                        }
+                        className="accent-amber-500"
+                      />
+                      Show resolved notes
+                    </label>
+                  </div>
+
+                  {visibleNotes.length === 0 && !loadingResolved ? (
+                    <div className="p-8 rounded-xl bg-stone-900 border border-stone-800 text-sm text-stone-400 text-center">
+                      No shift notes match this filter.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {visibleNotes.map((note) => (
+                        <article
+                          key={note.id}
+                          className={`rounded-xl border p-4 space-y-2.5 transition ${
+                            note.resolved
+                              ? 'bg-stone-900/50 border-stone-800/70 opacity-65'
+                              : note.pinned
+                              ? 'bg-stone-900 border-amber-500/50'
+                              : 'bg-stone-900 border-stone-800'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`text-[11px] uppercase tracking-wider font-bold px-2 py-0.5 rounded border ${priorityBadgeClass(
+                                  note.priority
+                                )}`}
+                              >
+                                {note.priority}
+                              </span>
+                              {note.pinned && (
+                                <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/40">
+                                  Pinned
+                                </span>
+                              )}
+                              {note.resolved && (
+                                <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800">
+                                  Resolved
+                                </span>
+                              )}
+                              <span className="text-xs font-medium text-stone-300">
+                                {note.authorName}
+                              </span>
+                              <span className="text-xs text-stone-500">
+                                · {formatTimestamp(note.createdAt)}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateNoteFlag(note, {
+                                    pinned: !note.pinned,
+                                  })
+                                }
+                                className="px-2 py-1 rounded bg-stone-800 hover:bg-stone-700 text-xs text-stone-200 cursor-pointer"
+                              >
+                                {note.pinned ? 'Unpin' : 'Pin'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateNoteFlag(note, {
+                                    resolved: !note.resolved,
+                                  })
+                                }
+                                className="px-2 py-1 rounded bg-stone-800 hover:bg-stone-700 text-xs text-stone-200 cursor-pointer"
+                              >
+                                {note.resolved ? 'Reopen' : 'Resolve'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteNote(note)}
+                                className="px-2 py-1 rounded bg-stone-950 hover:bg-red-950 text-xs text-stone-400 hover:text-red-300 border border-stone-800 cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+
+                          <p
+                            className={`text-sm whitespace-pre-wrap leading-relaxed ${
+                              note.resolved
+                                ? 'line-through text-stone-400'
+                                : 'text-stone-100'
+                            }`}
+                          >
+                            {note.message}
+                          </p>
+                        </article>
+                      ))}
+
+                      {showResolvedNotes && loadingResolved && (
+                        <div className="p-4 text-center text-xs text-stone-400">
+                          Loading resolved notes...
+                        </div>
+                      )}
+
+                      {showResolvedNotes &&
+                        hasMoreResolved &&
+                        !loadingResolved && (
+                          <div className="pt-1 text-center">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                loadResolvedPage(resolvedNotes.length)
+                              }
+                              className="px-4 py-2 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-700 text-xs font-medium text-stone-200 cursor-pointer"
+                            >
+                              Load Older Resolved Notes
+                            </button>
+                          </div>
+                        )}
+                    </div>
+                  )}
+                </section>
+              </div>
+            ) : activeTab === 'equipment' ? (
+              /* TAB 2: EQUIPMENT PROFILES */
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                {/* Sidebar: Saved Equipment */}
+                <aside className="lg:col-span-4 bg-stone-900 border border-stone-800 rounded-xl p-4 space-y-3 h-fit">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-base font-semibold text-stone-100">
+                      Saved Equipment
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => resetNewEquipment('mixer')}
+                      className="px-3 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-stone-950 cursor-pointer"
+                    >
+                      + New
                     </button>
                   </div>
 
-                  <div className="space-y-2">
-                    {currentChecklistTasks.map((task, idx) => (
-                      <div
-                        key={task.id}
-                        className="grid grid-cols-12 gap-2 items-center bg-stone-950 border border-stone-800 rounded-lg p-2"
+                  {equipment.length === 0 ? (
+                    <p className="text-xs text-stone-400 py-2">
+                      No equipment profiles yet. Add your spiral mixer, deck oven, or speed racks to sync capacity with the Bake Day Planner.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {equipment.map((item) => {
+                        const isSelected = editingEquipId === item.id;
+                        let summary = '';
+                        if (item.equipmentType === 'mixer') {
+                          summary = `Max ${item.maxBowlCapacityKg ?? 0} kg · Friction ${
+                            item.defaultFrictionFactorF ?? 0
+                          }°F`;
+                        } else if (item.equipmentType === 'oven') {
+                          const totalCap =
+                            (item.deckCount ?? 0) * (item.unitsPerDeck ?? 0);
+                          summary = `${item.deckCount ?? 0} decks × ${
+                            item.unitsPerDeck ?? 0
+                          } (${totalCap}/load) · ${item.bakeCycleMins ?? 0} min`;
+                        } else {
+                          summary = `${item.pansPerRack ?? 0} sheet pans / rack`;
+                        }
+
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => loadEquipIntoEditor(item)}
+                            className={`w-full text-left p-3 rounded-lg border transition cursor-pointer ${
+                              isSelected
+                                ? 'bg-amber-500/15 border-amber-500'
+                                : 'bg-stone-950 border-stone-800 hover:border-stone-700'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-sm text-stone-100">
+                                {item.name}
+                              </span>
+                              <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-stone-800 text-stone-300">
+                                {item.equipmentType}
+                              </span>
+                            </div>
+                            <div className="text-xs text-stone-400 mt-1">
+                              {summary}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </aside>
+
+                {/* Equipment Editor */}
+                <section className="lg:col-span-8 bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 pb-3">
+                    <h2 className="text-lg font-semibold text-stone-100">
+                      {editingEquipId
+                        ? 'Edit Equipment Profile'
+                        : 'Create Equipment Profile'}
+                    </h2>
+                    <div className="flex items-center gap-2">
+                      {editingEquipId && (
+                        <button
+                          type="button"
+                          onClick={handleDeleteEquipment}
+                          disabled={saving}
+                          className="px-3 py-1.5 rounded-lg bg-red-950/70 hover:bg-red-900 border border-red-800 text-xs font-medium text-red-200 cursor-pointer"
+                        >
+                          Delete
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleSaveEquipment}
+                        disabled={saving}
+                        className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-sm font-semibold text-stone-950 cursor-pointer"
                       >
-                        <div className="col-span-1 flex flex-col items-center gap-0.5">
+                        {saving ? 'Saving...' : 'Save Equipment'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs text-stone-400 mb-1">
+                        Equipment Name
+                      </label>
+                      <input
+                        type="text"
+                        placeholder={
+                          equipType === 'mixer'
+                            ? 'e.g., 50 kg Spiral Mixer'
+                            : equipType === 'oven'
+                            ? 'e.g., 3-Deck Stone Hearth Oven'
+                            : 'e.g., Full-Size 20-Pan Speed Rack'
+                        }
+                        value={equipName}
+                        onChange={(e) => setEquipName(e.target.value)}
+                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-stone-400 mb-1">
+                        Equipment Type
+                      </label>
+                      <select
+                        value={equipType}
+                        onChange={(e) =>
+                          setEquipType(normalizeEquipmentType(e.target.value))
+                        }
+                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-3 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                      >
+                        <option value="mixer">
+                          Mixer (Bowl Capacity &amp; Friction)
+                        </option>
+                        <option value="oven">
+                          Oven (Decks &amp; Bake Cycle)
+                        </option>
+                        <option value="rack">Rack (Pan Capacity)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg bg-stone-950 border border-stone-800 p-4 space-y-4">
+                    <div className="text-xs uppercase tracking-wider font-semibold text-amber-400">
+                      {formatEquipmentTypeLabel(equipType)} Specs
+                    </div>
+
+                    {equipType === 'mixer' && (
+                      <>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Max Bowl Capacity
+                            </label>
+                            <DecimalInput
+                              min={1}
+                              suffix="kg"
+                              value={maxBowlCapacityKg}
+                              onChange={setMaxBowlCapacityKg}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Min Fill Warning
+                            </label>
+                            <DecimalInput
+                              suffix="%"
+                              value={minFillWarningPct}
+                              onChange={setMinFillWarningPct}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Default Friction Factor
+                            </label>
+                            <DecimalInput
+                              suffix="°F"
+                              value={defaultFrictionFactorF}
+                              onChange={setDefaultFrictionFactorF}
+                            />
+                          </div>
+                        </div>
+                        <p className="text-xs text-stone-400">
+                          Minimum recommended batch:{' '}
+                          <span className="font-mono text-stone-200">
+                            {(
+                              (maxBowlCapacityKg * minFillWarningPct) /
+                              100
+                            ).toFixed(1)}{' '}
+                            kg
+                          </span>{' '}
+                          · Automatically available in the Bake Day Planner mixer selector.
+                        </p>
+                      </>
+                    )}
+
+                    {equipType === 'oven' && (
+                      <>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Deck / Rack Count
+                            </label>
+                            <DecimalInput
+                              integerOnly
+                              min={1}
+                              value={deckCount}
+                              onChange={setDeckCount}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Units / Pans per Deck
+                            </label>
+                            <DecimalInput
+                              integerOnly
+                              min={1}
+                              value={unitsPerDeck}
+                              onChange={setUnitsPerDeck}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs text-stone-400 mb-1">
+                              Avg. Bake Cycle
+                            </label>
+                            <DecimalInput
+                              integerOnly
+                              min={1}
+                              suffix="min"
+                              value={bakeCycleMins}
+                              onChange={setBakeCycleMins}
+                            />
+                          </div>
+                        </div>
+                        <p className="text-xs text-stone-400">
+                          Total capacity per oven load:{' '}
+                          <span className="font-mono text-amber-300 font-semibold">
+                            {deckCount * unitsPerDeck} units/pans
+                          </span>{' '}
+                          · Est. throughput:{' '}
+                          <span className="font-mono text-stone-200">
+                            {bakeCycleMins > 0
+                              ? Math.round(
+                                  (deckCount * unitsPerDeck * 60) / bakeCycleMins
+                                )
+                              : 0}
+                            /hr
+                          </span>
+                        </p>
+                      </>
+                    )}
+
+                    {equipType === 'rack' && (
+                      <div className="max-w-xs">
+                        <label className="block text-xs text-stone-400 mb-1">
+                          Sheet Pans per Rack
+                        </label>
+                        <DecimalInput
+                          integerOnly
+                          min={1}
+                          suffix="pans"
+                          value={pansPerRack}
+                          onChange={setPansPerRack}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </section>
+              </div>
+            ) : (
+              /* TAB 3: PRINTABLE MANAGER & BAKER CHECKLISTS */
+              <div className="space-y-6">
+                {/* Screen-Only Controls */}
+                <section className="print:hidden bg-stone-900 border border-stone-800 rounded-xl p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 pb-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {TEMPLATE_KEYS.map((key) => {
+                        const tpl = DEFAULT_CHECKLIST_TEMPLATES[key];
+                        const active = selectedTemplate === key;
+                        return (
                           <button
+                            key={key}
                             type="button"
-                            disabled={idx === 0}
-                            onClick={() =>
-                              handleMoveChecklistTask(task.id, 'up')
-                            }
-                            className="text-[11px] text-stone-400 hover:text-amber-300 disabled:opacity-25 cursor-pointer"
-                            title="Move up"
+                            onClick={() => {
+                              setSelectedTemplate(key);
+                              setCheckedTaskIds({});
+                              setStatusMsg(null);
+                            }}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                              active
+                                ? 'bg-amber-500 text-stone-950'
+                                : 'bg-stone-950 border border-stone-800 text-stone-300 hover:border-stone-700'
+                            }`}
                           >
-                            ▲
+                            {tpl.label}
                           </button>
-                          <button
-                            type="button"
-                            disabled={idx === currentChecklistTasks.length - 1}
-                            onClick={() =>
-                              handleMoveChecklistTask(task.id, 'down')
-                            }
-                            className="text-[11px] text-stone-400 hover:text-amber-300 disabled:opacity-25 cursor-pointer"
-                            title="Move down"
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsEditingTasks((prev) => !prev)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                          isEditingTasks
+                            ? 'bg-amber-500/20 border-amber-500/60 text-amber-300'
+                            : 'bg-stone-800 hover:bg-stone-700 border-stone-700 text-stone-200'
+                        }`}
+                      >
+                        {isEditingTasks ? 'Done Customizing' : 'Customize Tasks'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handlePrintChecklist}
+                        className="px-4 py-1.5 rounded-lg bg-stone-100 hover:bg-white text-xs font-bold text-stone-950 transition cursor-pointer"
+                      >
+                        Print Checklist
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                    <div className="sm:col-span-3">
+                      <label className="block text-xs text-stone-400 mb-1">
+                        Shift Date
+                      </label>
+                      <input
+                        type="date"
+                        value={checklistDate}
+                        onChange={(e) => setChecklistDate(e.target.value)}
+                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100"
+                      />
+                    </div>
+                    <div className="sm:col-span-4">
+                      <label className="block text-xs text-stone-400 mb-1">
+                        Assigned Baker / Manager (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Leave blank to hand-write on clipboard"
+                        value={checklistAssignedTo}
+                        onChange={(e) => setChecklistAssignedTo(e.target.value)}
+                        className="w-full rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div className="sm:col-span-5 flex flex-wrap items-center gap-4 pb-1.5">
+                      <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={includeTempLogOnPrint}
+                          onChange={(e) =>
+                            setIncludeTempLogOnPrint(e.target.checked)
+                          }
+                          className="accent-amber-500"
+                        />
+                        Include Temp Log Strip
+                      </label>
+                      <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={includeShiftNotesOnPrint}
+                          onChange={(e) =>
+                            setIncludeShiftNotesOnPrint(e.target.checked)
+                          }
+                          className="accent-amber-500"
+                        />
+                        Include Active Shift Notes ({activeNotes.length})
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Screen-Only Task Customizer */}
+                  {isEditingTasks && (
+                    <div className="pt-4 border-t border-stone-800 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-semibold uppercase tracking-wider text-amber-400">
+                          Edit Tasks for {activeTemplateMeta.label}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleResetTemplate}
+                          className="px-2.5 py-1 rounded bg-stone-950 hover:bg-stone-800 border border-stone-700 text-[11px] text-stone-300 cursor-pointer"
+                        >
+                          Reset to Default Template
+                        </button>
+                      </div>
+
+                      <div className="space-y-2">
+                        {currentChecklistTasks.map((task, idx) => (
+                          <div
+                            key={task.id}
+                            className="grid grid-cols-12 gap-2 items-center bg-stone-950 border border-stone-800 rounded-lg p-2"
                           >
-                            ▼
-                          </button>
+                            <div className="col-span-1 flex flex-col items-center gap-0.5">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() =>
+                                  handleMoveChecklistTask(task.id, 'up')
+                                }
+                                className="text-[11px] text-stone-400 hover:text-amber-300 disabled:opacity-25 cursor-pointer"
+                                title="Move up"
+                              >
+                                ▲
+                              </button>
+                              <button
+                                type="button"
+                                disabled={
+                                  idx === currentChecklistTasks.length - 1
+                                }
+                                onClick={() =>
+                                  handleMoveChecklistTask(task.id, 'down')
+                                }
+                                className="text-[11px] text-stone-400 hover:text-amber-300 disabled:opacity-25 cursor-pointer"
+                                title="Move down"
+                              >
+                                ▼
+                              </button>
+                            </div>
+                            <div className="col-span-3">
+                              <input
+                                type="text"
+                                value={task.section}
+                                onChange={(e) =>
+                                  handleEditChecklistTask(task.id, {
+                                    section: e.target.value,
+                                  })
+                                }
+                                placeholder="Section"
+                                className="w-full rounded bg-stone-900 border border-stone-700 px-2 py-1 text-xs text-stone-200"
+                              />
+                            </div>
+                            <div className="col-span-7">
+                              <input
+                                type="text"
+                                value={task.text}
+                                onChange={(e) =>
+                                  handleEditChecklistTask(task.id, {
+                                    text: e.target.value,
+                                  })
+                                }
+                                placeholder="Checklist task..."
+                                className="w-full rounded bg-stone-900 border border-stone-700 px-2 py-1 text-xs text-stone-100"
+                              />
+                            </div>
+                            <div className="col-span-1 text-right">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleRemoveChecklistTask(task.id)
+                                }
+                                className="px-2 py-1 rounded text-xs text-stone-400 hover:text-red-300 hover:bg-red-950/60 cursor-pointer"
+                                title="Remove task"
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <form
+                        onSubmit={handleAddChecklistTask}
+                        className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1"
+                      >
+                        <input
+                          type="text"
+                          placeholder="Section (e.g., Closing)"
+                          value={newTaskSection}
+                          onChange={(e) => setNewTaskSection(e.target.value)}
+                          className="sm:col-span-3 rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-xs text-stone-100 focus:outline-none focus:border-amber-500"
+                        />
+                        <input
+                          type="text"
+                          required
+                          placeholder="Add a custom checklist task..."
+                          value={newTaskText}
+                          onChange={(e) => setNewTaskText(e.target.value)}
+                          className="sm:col-span-7 rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-xs text-stone-100 focus:outline-none focus:border-amber-500"
+                        />
+                        <button
+                          type="submit"
+                          className="sm:col-span-2 rounded-md bg-amber-500 hover:bg-amber-400 px-3 py-1.5 text-xs font-bold text-stone-950 cursor-pointer"
+                        >
+                          + Add Task
+                        </button>
+                      </form>
+                    </div>
+                  )}
+                </section>
+
+                {/* Printable Clipboard Sheet */}
+                <section className="bg-white text-black rounded-xl p-6 md:p-8 border border-stone-300 space-y-5 print:border-0 print:rounded-none print:p-0">
+                  {/* Sheet Header */}
+                  <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-black pb-3">
+                    <div>
+                      <div className="text-[11px] uppercase tracking-widest font-bold text-neutral-600">
+                        {bakeryName} · BenchOS {activeTemplateMeta.roleBadge}{' '}
+                        Checklist
+                      </div>
+                      <h2 className="text-2xl font-black tracking-tight mt-0.5">
+                        {activeTemplateMeta.label}
+                      </h2>
+                      <p className="text-xs text-neutral-700 mt-0.5">
+                        {activeTemplateMeta.subtitle}
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-xs min-w-[230px]">
+                      <div className="border border-black px-2.5 py-1.5">
+                        <div className="text-[10px] uppercase font-bold text-neutral-600">
+                          Date
                         </div>
-                        <div className="col-span-3">
-                          <input
-                            type="text"
-                            value={task.section}
-                            onChange={(e) =>
-                              handleEditChecklistTask(task.id, {
-                                section: e.target.value,
-                              })
-                            }
-                            placeholder="Section"
-                            className="w-full rounded bg-stone-900 border border-stone-700 px-2 py-1 text-xs text-stone-200"
-                          />
+                        <div className="font-mono font-bold text-sm">
+                          {checklistDate || '____ / ____ / ____'}
                         </div>
-                        <div className="col-span-7">
-                          <input
-                            type="text"
-                            value={task.text}
-                            onChange={(e) =>
-                              handleEditChecklistTask(task.id, {
-                                text: e.target.value,
-                              })
-                            }
-                            placeholder="Checklist task..."
-                            className="w-full rounded bg-stone-900 border border-stone-700 px-2 py-1 text-xs text-stone-100"
-                          />
+                      </div>
+                      <div className="border border-black px-2.5 py-1.5">
+                        <div className="text-[10px] uppercase font-bold text-neutral-600">
+                          Lead / Staff
                         </div>
-                        <div className="col-span-1 text-right">
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveChecklistTask(task.id)}
-                            className="px-2 py-1 rounded text-xs text-stone-400 hover:text-red-300 hover:bg-red-950/60 cursor-pointer"
-                            title="Remove task"
+                        <div className="font-semibold text-sm truncate">
+                          {checklistAssignedTo.trim() || '______________'}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Optional Food-Safety & Bench Temp Strip */}
+                  {includeTempLogOnPrint && (
+                    <div className="border border-black p-3 bg-neutral-50">
+                      <div className="text-[10px] uppercase tracking-wider font-black mb-2">
+                        Shift Temperature Log (°F / °C)
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                        <div>
+                          <span className="font-bold">Walk-In Cooler:</span>{' '}
+                          ________
+                        </div>
+                        <div>
+                          <span className="font-bold">Retarder / Freezer:</span>{' '}
+                          ________
+                        </div>
+                        <div>
+                          <span className="font-bold">Room / Flour:</span>{' '}
+                          ________
+                        </div>
+                        <div>
+                          <span className="font-bold">Levain / Time:</span>{' '}
+                          ________
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Optional Active Shift Handoff Notes */}
+                  {includeShiftNotesOnPrint && activeNotes.length > 0 && (
+                    <div className="border-2 border-black p-3 space-y-1.5">
+                      <div className="text-[11px] uppercase tracking-wider font-black">
+                        Active Shift Handoff Notes ({activeNotes.length})
+                      </div>
+                      <ul className="space-y-1 text-xs">
+                        {activeNotes.slice(0, 6).map((note) => (
+                          <li
+                            key={note.id}
+                            className="flex items-start gap-2 leading-snug"
                           >
-                            ✕
-                          </button>
-                        </div>
+                            <span className="font-black uppercase text-[10px] border border-black px-1 py-0.5 shrink-0">
+                              {note.priority}
+                            </span>
+                            <span>
+                              <strong>{note.authorName}:</strong> {note.message}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* Interactive + Printable Task Sections */}
+                  <div className="space-y-4">
+                    <div className="print:hidden flex items-center justify-between text-xs text-neutral-600">
+                      <span>
+                        Tap tasks to check off on tablet, or click{' '}
+                        <strong>Print Checklist</strong> for a clean clipboard sheet.
+                      </span>
+                      <span className="font-mono font-bold text-black">
+                        {completedChecklistCount} /{' '}
+                        {currentChecklistTasks.length} done
+                      </span>
+                    </div>
+
+                    {groupedChecklistSections.map((group) => (
+                      <div key={group.section} className="space-y-1.5">
+                        <h3 className="text-xs font-black uppercase tracking-wider border-b border-black pb-1">
+                          {group.section}
+                        </h3>
+                        <table className="w-full text-sm text-left border-collapse">
+                          <thead>
+                            <tr className="text-[10px] uppercase text-neutral-600 border-b border-neutral-300">
+                              <th className="py-1 w-8">✓</th>
+                              <th className="py-1 pr-3">Task</th>
+                              <th className="py-1 pl-3 w-32 text-right">
+                                Time / Init.
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-neutral-300">
+                            {group.tasks.map((task) => {
+                              const checked = Boolean(checkedTaskIds[task.id]);
+                              return (
+                                <tr
+                                  key={task.id}
+                                  onClick={() =>
+                                    handleToggleScreenCheck(task.id)
+                                  }
+                                  className="cursor-pointer hover:bg-neutral-100 print:hover:bg-white"
+                                >
+                                  <td className="py-2 text-lg leading-none align-top">
+                                    <span className="print:hidden">
+                                      {checked ? '☑' : '☐'}
+                                    </span>
+                                    <span className="hidden print:inline">
+                                      ☐
+                                    </span>
+                                  </td>
+                                  <td
+                                    className={`py-2 pr-3 leading-snug ${
+                                      checked
+                                        ? 'line-through text-neutral-400 print:no-underline print:text-black'
+                                        : 'text-black'
+                                    }`}
+                                  >
+                                    {task.text}
+                                  </td>
+                                  <td className="py-2 pl-3 text-right font-mono text-xs text-neutral-500">
+                                    _____ / ___
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
                       </div>
                     ))}
                   </div>
 
-                  <form
-                    onSubmit={handleAddChecklistTask}
-                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1"
-                  >
-                    <input
-                      type="text"
-                      placeholder="Section (e.g., Closing)"
-                      value={newTaskSection}
-                      onChange={(e) => setNewTaskSection(e.target.value)}
-                      className="sm:col-span-3 rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-xs text-stone-100 focus:outline-none focus:border-amber-500"
-                    />
-                    <input
-                      type="text"
-                      required
-                      placeholder="Add a custom checklist task..."
-                      value={newTaskText}
-                      onChange={(e) => setNewTaskText(e.target.value)}
-                      className="sm:col-span-7 rounded-md bg-stone-950 border border-stone-700 px-2.5 py-1.5 text-xs text-stone-100 focus:outline-none focus:border-amber-500"
-                    />
-                    <button
-                      type="submit"
-                      className="sm:col-span-2 rounded-md bg-amber-500 hover:bg-amber-400 px-3 py-1.5 text-xs font-bold text-stone-950 cursor-pointer"
-                    >
-                      + Add Task
-                    </button>
-                  </form>
-                </div>
-              )}
-            </section>
+                  {/* Handwritten Shift Notes Box */}
+                  <div className="border border-neutral-400 p-3 space-y-4">
+                    <div className="text-[10px] uppercase tracking-wider font-bold text-neutral-600">
+                      Shift Notes / Low-Stock Callouts / Maintenance Issues
+                    </div>
+                    <div className="border-b border-neutral-300 h-4" />
+                    <div className="border-b border-neutral-300 h-4" />
+                  </div>
 
-            {/* Printable Clipboard Sheet */}
-            <section className="bg-white text-black rounded-xl p-6 md:p-8 border border-stone-300 space-y-5 print:border-0 print:rounded-none print:p-0">
-              {/* Sheet Header */}
-              <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-black pb-3">
-                <div>
-                  <div className="text-[11px] uppercase tracking-widest font-bold text-neutral-600">
-                    {bakeryName} · BenchOS {activeTemplateMeta.roleBadge} Checklist
-                  </div>
-                  <h2 className="text-2xl font-black tracking-tight mt-0.5">
-                    {activeTemplateMeta.label}
-                  </h2>
-                  <p className="text-xs text-neutral-700 mt-0.5">
-                    {activeTemplateMeta.subtitle}
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2 text-xs min-w-[230px]">
-                  <div className="border border-black px-2.5 py-1.5">
-                    <div className="text-[10px] uppercase font-bold text-neutral-600">
-                      Date
-                    </div>
-                    <div className="font-mono font-bold text-sm">
-                      {checklistDate || '____ / ____ / ____'}
-                    </div>
-                  </div>
-                  <div className="border border-black px-2.5 py-1.5">
-                    <div className="text-[10px] uppercase font-bold text-neutral-600">
-                      Lead / Staff
-                    </div>
-                    <div className="font-semibold text-sm truncate">
-                      {checklistAssignedTo.trim() || '______________'}
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Optional Food-Safety & Bench Temp Strip */}
-              {includeTempLogOnPrint && (
-                <div className="border border-black p-3 bg-neutral-50">
-                  <div className="text-[10px] uppercase tracking-wider font-black mb-2">
-                    Shift Temperature Log (°F / °C)
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  {/* Baker & Manager Sign-Off Footer */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-3 border-t-2 border-black text-xs">
                     <div>
-                      <span className="font-bold">Walk-In Cooler:</span>{' '}
-                      ________
+                      <span className="font-bold">Completed By:</span>{' '}
+                      ___________________
                     </div>
                     <div>
-                      <span className="font-bold">Retarder / Freezer:</span>{' '}
-                      ________
+                      <span className="font-bold">Manager Verification:</span>{' '}
+                      ______________
                     </div>
                     <div>
-                      <span className="font-bold">Room / Flour:</span>{' '}
-                      ________
-                    </div>
-                    <div>
-                      <span className="font-bold">Levain / Time:</span>{' '}
-                      ________
+                      <span className="font-bold">Sign-Off Time:</span>{' '}
+                      ______________
                     </div>
                   </div>
-                </div>
-              )}
-
-              {/* Optional Active Shift Handoff Notes */}
-              {includeShiftNotesOnPrint && activeNotes.length > 0 && (
-                <div className="border-2 border-black p-3 space-y-1.5">
-                  <div className="text-[11px] uppercase tracking-wider font-black">
-                    Active Shift Handoff Notes ({activeNotes.length})
-                  </div>
-                  <ul className="space-y-1 text-xs">
-                    {activeNotes.slice(0, 6).map((note) => (
-                      <li
-                        key={note.id}
-                        className="flex items-start gap-2 leading-snug"
-                      >
-                        <span className="font-black uppercase text-[10px] border border-black px-1 py-0.5 shrink-0">
-                          {note.priority}
-                        </span>
-                        <span>
-                          <strong>{note.authorName}:</strong> {note.message}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {/* Interactive + Printable Task Sections */}
-              <div className="space-y-4">
-                <div className="print:hidden flex items-center justify-between text-xs text-neutral-600">
-                  <span>
-                    Tap tasks to check off on tablet, or click{' '}
-                    <strong>Print Checklist</strong> for a clean clipboard sheet.
-                  </span>
-                  <span className="font-mono font-bold text-black">
-                    {completedChecklistCount} / {currentChecklistTasks.length}{' '}
-                    done
-                  </span>
-                </div>
-
-                {groupedChecklistSections.map((group) => (
-                  <div key={group.section} className="space-y-1.5">
-                    <h3 className="text-xs font-black uppercase tracking-wider border-b border-black pb-1">
-                      {group.section}
-                    </h3>
-                    <table className="w-full text-sm text-left border-collapse">
-                      <thead>
-                        <tr className="text-[10px] uppercase text-neutral-600 border-b border-neutral-300">
-                          <th className="py-1 w-8">✓</th>
-                          <th className="py-1 pr-3">Task</th>
-                          <th className="py-1 pl-3 w-32 text-right">
-                            Time / Init.
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-neutral-300">
-                        {group.tasks.map((task) => {
-                          const checked = Boolean(checkedTaskIds[task.id]);
-                          return (
-                            <tr
-                              key={task.id}
-                              onClick={() => handleToggleScreenCheck(task.id)}
-                              className="cursor-pointer hover:bg-neutral-100 print:hover:bg-white"
-                            >
-                              <td className="py-2 text-lg leading-none align-top">
-                                <span className="print:hidden">
-                                  {checked ? '☑' : '☐'}
-                                </span>
-                                <span className="hidden print:inline">☐</span>
-                              </td>
-                              <td
-                                className={`py-2 pr-3 leading-snug ${
-                                  checked
-                                    ? 'line-through text-neutral-400 print:no-underline print:text-black'
-                                    : 'text-black'
-                                }`}
-                              >
-                                {task.text}
-                              </td>
-                              <td className="py-2 pl-3 text-right font-mono text-xs text-neutral-500">
-                                _____ / ___
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                ))}
+                </section>
               </div>
-
-              {/* Handwritten Shift Notes Box */}
-              <div className="border border-neutral-400 p-3 space-y-4">
-                <div className="text-[10px] uppercase tracking-wider font-bold text-neutral-600">
-                  Shift Notes / Low-Stock Callouts / Maintenance Issues
-                </div>
-                <div className="border-b border-neutral-300 h-4" />
-                <div className="border-b border-neutral-300 h-4" />
-              </div>
-
-              {/* Baker & Manager Sign-Off Footer */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-3 border-t-2 border-black text-xs">
-                <div>
-                  <span className="font-bold">Completed By:</span>{' '}
-                  ___________________
-                </div>
-                <div>
-                  <span className="font-bold">Manager Verification:</span>{' '}
-                  ______________
-                </div>
-                <div>
-                  <span className="font-bold">Sign-Off Time:</span>{' '}
-                  ______________
-                </div>
-              </div>
-            </section>
+            )}
           </div>
         )}
       </div>
+
+      <UpgradeModal
+        isOpen={showUpgradeModal}
+        onClose={() => setShowUpgradeModal(false)}
+        requiredTier="retail"
+        title="Unlock Operations Hub, Equipment & Printable Checklists"
+        description="Coordinate AM/PM shift handoffs, configure mixers, ovens, and speed racks, and print customizable baker & manager shift checklists. Included on the Retail plan and above."
+      />
     </main>
   );
 }
