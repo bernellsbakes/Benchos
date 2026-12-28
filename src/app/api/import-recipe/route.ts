@@ -125,7 +125,7 @@ export async function POST(req: NextRequest) {
       const pageRes = await fetch(rawUrl, {
         headers: {
           'User-Agent':
-            'Mozilla/5.0 (compatible; BenchOSRecipeImporter/1.0)',
+            'Mozilla/5.0 (compatible; FlourBenchRecipeImporter/1.0)',
         },
       });
 

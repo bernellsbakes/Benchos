@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { calculateDdt } from './ddt';
 
-describe('BenchOS Math Engine', () => {
+describe('FlourBench Math Engine', () => {
   it('computes 4-factor DDT and thermodynamic ice-water split accurately', () => {
     const res = calculateDdt({
       targetDdt: 78,

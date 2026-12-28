@@ -15,7 +15,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'BenchOS — Artisan Bakery Operating System',
+  title: 'FlourBench — Artisan Bakery Operating System',
   description:
     "Artisan baker's math, DDT & ice-water calculations, custom dough timers, bake day planning, costing, and FDA Big 9 allergen labels.",
 };

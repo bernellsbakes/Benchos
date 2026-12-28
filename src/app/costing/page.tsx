@@ -1644,7 +1644,7 @@ export default function CostingPage() {
         <header className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-800 pb-4">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-amber-400">
-              BenchOS · Costing &amp; Margins
+              FlourBench · Costing &amp; Margins
             </h1>
             <p className="text-sm text-stone-400">
               Track ingredient &amp; sub-recipe costs, per-unit retail &amp; wholesale margins, and daily P&amp;L break-even.

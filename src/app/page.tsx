@@ -33,7 +33,7 @@ const FEATURES = [
     icon: Camera,
     title: 'Photo & Link Recipe Importer',
     description:
-      'Snap a photo of a handwritten notebook or paste any recipe URL. BenchOS extracts ingredients and converts cups, spoons, and ounces straight to grams.',
+      'Snap a photo of a handwritten notebook or paste any recipe URL. FlourBench extracts ingredients and converts cups, spoons, and ounces straight to grams.',
   },
   {
     icon: Flame,
@@ -129,7 +129,7 @@ export default function LandingPage() {
               B
             </span>
             <span className="text-base font-bold tracking-tight text-stone-100">
-              BenchOS
+              FlourBench
             </span>
           </Link>
 
@@ -177,7 +177,7 @@ export default function LandingPage() {
             </h1>
 
             <p className="max-w-xl text-base leading-relaxed text-stone-300 sm:text-lg">
-              BenchOS replaces scattered spreadsheets and flour-dusted notebooks with
+              FlourBench replaces scattered spreadsheets and flour-dusted notebooks with
               one fast operating system—baker&apos;s math, multi-stage dough timers,
               photo-to-gram importing, DDT ice splits, live tablet checklists, FDA
               thermal labels, and PIN-protected margins.
@@ -473,7 +473,7 @@ export default function LandingPage() {
             <span className="flex h-6 w-6 items-center justify-center rounded bg-amber-500 text-[11px] font-extrabold text-stone-950">
               B
             </span>
-            <span className="font-semibold text-stone-300">BenchOS</span>
+            <span className="font-semibold text-stone-300">FlourBench</span>
             <span>· Artisan Bakery Operating System</span>
           </div>
 

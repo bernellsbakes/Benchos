@@ -1,5 +1,6 @@
 'use client';
 
+import React from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 
@@ -11,34 +12,43 @@ const NAV_ITEMS = [
   { href: '/labels', label: 'Labels' },
   { href: '/operations', label: 'Operations' },
   { href: '/settings', label: 'Settings' },
-];
+] as const;
 
-export function TopNav() {
-  const pathname = usePathname() ?? '';
+const HIDDEN_ROUTES = ['/', '/login', '/join', '/terms', '/privacy'];
 
-  // Keep the public landing page and auth/invite flows free of the internal app bar
+export default function TopNav() {
+  const pathname = usePathname();
+
   if (
-    pathname === '/' ||
-    pathname.startsWith('/login') ||
-    pathname.startsWith('/join')
+    !pathname ||
+    HIDDEN_ROUTES.some(
+      (route) => pathname === route || pathname.startsWith(`${route}/`)
+    )
   ) {
     return null;
   }
 
   return (
-    <nav className="sticky top-0 z-30 border-b border-stone-800 bg-stone-950/95 backdrop-blur print:hidden">
-      <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-3 py-2.5 sm:px-4">
+    <header className="print:hidden sticky top-0 z-40 w-full border-b border-stone-800 bg-stone-950/95 backdrop-blur">
+      <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3 md:px-8">
         <Link
-          href="/"
-          className="flex shrink-0 items-center gap-2 text-stone-100 hover:opacity-90"
+          href="/bench"
+          className="flex items-center gap-2.5 shrink-0 group"
         >
-          <span className="flex h-7 w-7 items-center justify-center rounded-md bg-amber-500 text-xs font-extrabold text-stone-950">
-            B
+          <img
+            src="/icon.svg"
+            alt="FlourBench"
+            className="h-8 w-8 rounded-lg shrink-0"
+          />
+          <span className="text-base font-bold tracking-tight text-stone-100 group-hover:text-amber-400 transition">
+            FlourBench
           </span>
-          <span className="text-sm font-bold tracking-tight">BenchOS</span>
         </Link>
 
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto sm:justify-end">
+        <nav
+          aria-label="Primary"
+          className="flex items-center gap-1 overflow-x-auto no-scrollbar"
+        >
           {NAV_ITEMS.map((item) => {
             const isActive =
               pathname === item.href || pathname.startsWith(`${item.href}/`);
@@ -47,20 +57,18 @@ export function TopNav() {
               <Link
                 key={item.href}
                 href={item.href}
-                className={`whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-sm transition ${
                   isActive
-                    ? 'bg-amber-500 text-stone-950'
-                    : 'text-stone-300 hover:bg-stone-800 hover:text-stone-100'
+                    ? 'bg-amber-500 font-semibold text-stone-950'
+                    : 'font-medium text-stone-300 hover:bg-stone-800/80 hover:text-stone-100'
                 }`}
               >
                 {item.label}
               </Link>
             );
           })}
-        </div>
+        </nav>
       </div>
-    </nav>
+    </header>
   );
 }
-
-export default TopNav;

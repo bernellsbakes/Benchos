@@ -1620,7 +1620,7 @@ export default function BakeDayPlannerPage() {
           <div>
             <div className="flex items-center gap-2.5">
               <h1 className="text-2xl font-bold tracking-tight text-amber-400">
-                BenchOS · Bake Day Planner
+                FlourBench · Bake Day Planner
               </h1>
               {canUsePlanner && activeBakeDayId && (
                 <span
@@ -2036,7 +2036,7 @@ export default function BakeDayPlannerPage() {
             {/* Print Header */}
             <div className="hidden print:block border-b-2 border-black pb-3 mb-4">
               <h1 className="text-2xl font-black">
-                BenchOS Bake Day Plan · {bakeDate} ({formatStatusLabel(bakeDayStatus)})
+                FlourBench Bake Day Plan · {bakeDate} ({formatStatusLabel(bakeDayStatus)})
               </h1>
               <div className="text-xs mt-1">
                 {plan.totalUnits} units ({plan.totalRetailUnits} retail /{' '}

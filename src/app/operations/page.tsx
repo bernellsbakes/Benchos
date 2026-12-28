@@ -1267,7 +1267,7 @@ export default function OperationsPage() {
         <header className="print:hidden flex flex-wrap items-center justify-between gap-4 border-b border-stone-800 pb-4">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-amber-400">
-              BenchOS · Operations Hub
+              FlourBench · Operations Hub
             </h1>
             <p className="text-sm text-stone-400">
               Coordinate AM/PM shift handoffs, configure shop equipment, and print daily manager &amp; baker checklists.
@@ -2066,7 +2066,7 @@ export default function OperationsPage() {
                   <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-black pb-3">
                     <div>
                       <div className="text-[11px] uppercase tracking-widest font-bold text-neutral-600">
-                        {bakeryName} · BenchOS {activeTemplateMeta.roleBadge}{' '}
+                        {bakeryName} · FlourBench {activeTemplateMeta.roleBadge}{' '}
                         Checklist
                       </div>
                       <h2 className="text-2xl font-black tracking-tight mt-0.5">

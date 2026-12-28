@@ -194,7 +194,7 @@ export default function SettingsPage() {
     if (billingParam === 'success') {
       setActiveTab('billing');
       setStatusMsg(
-        'Subscription updated! Your BenchOS plan is now active.'
+        'Subscription updated! Your FlourBench plan is now active.'
       );
     } else if (billingParam === 'canceled') {
       setActiveTab('billing');
@@ -638,7 +638,7 @@ export default function SettingsPage() {
         <header className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-800 pb-4">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-amber-400">
-              BenchOS · Bakery Settings
+              FlourBench · Bakery Settings
             </h1>
             <p className="text-sm text-stone-400">
               Manage bakery identity, label defaults, Manager PIN security, team invites, and billing.

@@ -994,7 +994,7 @@ export default function LabelsAndBenchPage() {
         <header className="print:hidden flex flex-wrap items-center justify-between gap-4 border-b border-stone-800 pb-4">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-amber-400">
-              BenchOS · Labels &amp; Bench Sheets
+              FlourBench · Labels &amp; Bench Sheets
             </h1>
             <p className="text-sm text-stone-400">
               Generate FDA Big 9 allergen labels and paper-ready production bench sheets.
@@ -1396,10 +1396,10 @@ export default function LabelsAndBenchPage() {
                 {!canPrintLabels && (
                   <div className="hidden print:block col-span-12 p-8 border-2 border-black text-center space-y-2">
                     <h2 className="text-xl font-black uppercase">
-                      BenchOS FDA Label Preview Mode
+                      FlourBench FDA Label Preview Mode
                     </h2>
                     <p className="text-sm">
-                      Upgrade to the BenchOS Cottage plan ($19/mo) in Settings → Billing &amp; Plan to print clean, watermark-free FDA &amp; Cottage Food labels.
+                      Upgrade to the FlourBench Cottage plan ($19/mo) in Settings → Billing &amp; Plan to print clean, watermark-free FDA &amp; Cottage Food labels.
                     </p>
                   </div>
                 )}
@@ -1681,7 +1681,7 @@ export default function LabelsAndBenchPage() {
                     <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-black pb-4">
                       <div>
                         <div className="text-xs uppercase tracking-widest font-bold text-neutral-600">
-                          BenchOS Production Sheet · {bakeDateLabel}
+                          FlourBench Production Sheet · {bakeDateLabel}
                         </div>
                         <h2 className="text-2xl font-black mt-1">
                           {effectiveSku.nameEn}
@@ -1882,7 +1882,7 @@ export default function LabelsAndBenchPage() {
 
                     {effectiveTier === 'free' && (
                       <div className="pt-2 border-t border-neutral-300 text-[10px] text-neutral-500 flex items-center justify-between">
-                        <span>Scaled with BenchOS</span>
+                        <span>Scaled with FlourBench</span>
                         <span>
                           Upgrade to Cottage for unlimited formulas &amp; clean FDA labels
                         </span>

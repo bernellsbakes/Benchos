@@ -902,7 +902,7 @@ export default function SubRecipesPage() {
         <header className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-800 pb-4">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-amber-400">
-              BenchOS · Sub-Recipes &amp; Additions
+              FlourBench · Sub-Recipes &amp; Additions
             </h1>
             <p className="text-sm text-stone-400">
               Build fillings, glazes, and inclusions, then attach them to SKUs for automated scaling, costing, and allergen labels.

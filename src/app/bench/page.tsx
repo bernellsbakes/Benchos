@@ -1994,7 +1994,7 @@ export default function FormulaBenchPage() {
 
         {effectiveTier === 'free' && (
           <div className="hidden print:flex items-center justify-between border-t border-stone-300 pt-2 text-[10px] text-stone-500">
-            <span>Scaled with BenchOS</span>
+            <span>Scaled with FlourBench</span>
             <span>Upgrade to Cottage for unlimited formulas &amp; clean FDA labels</span>
           </div>
         )}

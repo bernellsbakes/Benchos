@@ -101,7 +101,7 @@ export default function JoinBakeryPage() {
       <div className="w-full max-w-md bg-stone-900 border border-stone-800 rounded-2xl p-6 space-y-5 shadow-xl">
         <div className="space-y-1 text-center">
           <div className="text-xs uppercase tracking-widest font-bold text-amber-400">
-            BenchOS Team Invite
+            FlourBench Team Invite
           </div>
           <h1 className="text-2xl font-bold text-stone-100">
             Join Your Bakery
@@ -147,7 +147,7 @@ export default function JoinBakeryPage() {
           <div className="space-y-4 text-center">
             <div className="p-4 rounded-xl bg-stone-950 border border-stone-800 text-xs text-stone-300 space-y-2">
               <p>
-                Sign in or create a free BenchOS account first, then return to this link to join your bakery.
+                Sign in or create a free FlourBench account first, then return to this link to join your bakery.
               </p>
               {inviteCode && (
                 <p className="font-mono text-amber-300 text-sm">
