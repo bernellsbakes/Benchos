@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
+import { AlertTriangle, Lock, Printer } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import {
   getEffectiveTier,
@@ -1026,17 +1027,19 @@ export default function LabelsAndBenchPage() {
             {activeTab === 'labels' && !canPrintLabels ? (
               <Link
                 href="/settings?tab=billing"
-                className="px-4 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-sm font-semibold text-amber-300 transition"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-sm font-semibold text-amber-300 transition"
               >
-                🔒 Unlock Label Print
+                <Lock className="h-4 w-4" />
+                Unlock Label Print
               </Link>
             ) : (
               <button
                 type="button"
                 onClick={() => window.print()}
                 disabled={loading || !selectedSku}
-                className="px-4 py-2 rounded-lg bg-stone-100 hover:bg-white disabled:opacity-50 text-sm font-semibold text-stone-950 transition cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-stone-100 hover:bg-white disabled:opacity-50 text-sm font-semibold text-stone-950 transition cursor-pointer"
               >
+                <Printer className="h-4 w-4" />
                 {activeTab === 'labels' ? 'Print Label' : 'Print Bench Sheet'}
               </button>
             )}
@@ -1560,7 +1563,7 @@ export default function LabelsAndBenchPage() {
                                 key={idx}
                                 className="whitespace-nowrap text-[11px] font-black tracking-[0.22em] uppercase text-red-700"
                               >
-                                BENCHOS PREVIEW · UPGRADE TO PRINT · BENCHOS PREVIEW · UPGRADE TO PRINT
+                                FLOURBENCH PREVIEW · UPGRADE TO PRINT · FLOURBENCH PREVIEW · UPGRADE TO PRINT
                               </div>
                             ))}
                           </div>
@@ -1596,6 +1599,21 @@ export default function LabelsAndBenchPage() {
                             </div>
                           )}
                         </div>
+                      </div>
+
+                      {/* Screen-only FDA Verification Footnote */}
+                      <div className="print:hidden rounded-xl border border-stone-800 bg-stone-900/70 p-4 text-xs text-stone-400 leading-relaxed flex items-start gap-3">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500 mt-0.5" />
+                        <p>
+                          <strong className="text-stone-200">
+                            Verification Required:
+                          </strong>{' '}
+                          Ingredient declarations, descending weight order, and Big 9 allergen
+                          statements are generated from your entered formulas and sub-recipes as a
+                          drafting aid only. Always verify net weights, sub-ingredient breakdowns,
+                          cottage food disclaimers, and current FDA or state labeling regulations
+                          before printing or selling packaged products.
+                        </p>
                       </div>
 
                       {!canPrintLabels && (
