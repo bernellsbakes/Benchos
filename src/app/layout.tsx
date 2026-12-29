@@ -2,7 +2,6 @@ import type { Metadata } from 'next';
 import { Geist, Geist_Mono } from 'next/font/google';
 import './globals.css';
 import TopNav from '@/components/TopNav';
-import { DoughTimerProvider } from '@/components/DoughTimerProvider';
 
 const geistSans = Geist({
   variable: '--font-geist-sans',
@@ -15,9 +14,13 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'FlourBench — Artisan Bakery Operating System',
+  title: 'FlourBench — Artisan Bakery Operations',
   description:
-    "Artisan baker's math, DDT & ice-water calculations, custom dough timers, bake day planning, costing, and FDA Big 9 allergen labels.",
+    'Baker’s percentage scaling, DDT water temps, recipe costing, FDA labels, and daily bake-day planning.',
+  icons: {
+    icon: '/icon.svg',
+    apple: '/icon.svg',
+  },
 };
 
 export default function RootLayout({
@@ -26,14 +29,12 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
+    <html lang="en" className="dark">
       <body
         className={`${geistSans.variable} ${geistMono.variable} antialiased bg-stone-950 text-stone-100`}
       >
-        <DoughTimerProvider>
-          <TopNav />
-          {children}
-        </DoughTimerProvider>
+        <TopNav />
+        {children}
       </body>
     </html>
   );

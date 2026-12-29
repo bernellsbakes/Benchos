@@ -32,6 +32,7 @@ import {
   normalizeFlourPercentages,
   scaleMotherDough,
 } from '@/lib/math/bakers-math';
+import BrandMark from '@/components/BrandMark';
 import { calculateDdt } from '@/lib/math/ddt';
 import { createClient } from '@/lib/supabase/client';
 import {
@@ -1093,9 +1094,7 @@ export default function FormulaBenchPage() {
       >
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2.5 px-3 py-3 sm:px-4">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-500 font-bold text-stone-950">
-              B
-            </div>
+            <BrandMark size="md" />
             <div>
               <h1 className="text-lg font-bold tracking-tight">Formula Bench</h1>
               <p className={`text-xs ${mutedText}`}>
