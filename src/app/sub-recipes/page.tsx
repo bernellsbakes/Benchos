@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
+import { ensureDefaultSkuForDough } from '@/lib/supabase/ensureDefaultSku';
 import {
   getEffectiveTier,
   getPlanLimits,
@@ -42,8 +43,10 @@ interface SubRecipeItem {
 
 interface SkuOption {
   id: string;
+  motherDoughId: string | null;
   nameEn: string;
   unitRawWeightG: number;
+  isDraft?: boolean;
 }
 
 interface SkuAdditionItem {
@@ -256,41 +259,53 @@ export default function SubRecipesPage() {
         const activeBakeryId = String(resolvedBakeryId);
         setBakeryId(activeBakeryId);
 
-        const [bakeryRes, ingRes, subRes, subLinesRes, skusRes, addRes] =
-          await Promise.all([
-            supabase
-              .from('bakeries')
-              .select('subscription_tier, subscription_status')
-              .eq('id', activeBakeryId)
-              .maybeSingle(),
-            supabase
-              .from('ingredients')
-              .select('id, name_en, name_es')
-              .eq('bakery_id', activeBakeryId)
-              .order('name_en', { ascending: true }),
-            supabase
-              .from('sub_recipes')
-              .select('id, name_en, name_es, prep_offset_days, yield_weight_g')
-              .eq('bakery_id', activeBakeryId)
-              .order('name_en', { ascending: true }),
-            supabase
-              .from('sub_recipe_lines')
-              .select('id, sub_recipe_id, ingredient_id, weight_g, sort_order')
-              .eq('bakery_id', activeBakeryId)
-              .order('sort_order', { ascending: true }),
-            supabase
-              .from('skus')
-              .select('id, name_en, unit_raw_weight_g, active')
-              .eq('bakery_id', activeBakeryId)
-              .order('name_en', { ascending: true }),
-            supabase
-              .from('sku_additions')
-              .select(
-                'id, sku_id, ingredient_id, sub_recipe_id, calc_mode, amount, stage, prep_offset_days, sort_order'
-              )
-              .eq('bakery_id', activeBakeryId)
-              .order('sort_order', { ascending: true }),
-          ]);
+        const [
+          bakeryRes,
+          ingRes,
+          subRes,
+          subLinesRes,
+          skusRes,
+          doughsRes,
+          addRes,
+        ] = await Promise.all([
+          supabase
+            .from('bakeries')
+            .select('subscription_tier, subscription_status')
+            .eq('id', activeBakeryId)
+            .maybeSingle(),
+          supabase
+            .from('ingredients')
+            .select('id, name_en, name_es')
+            .eq('bakery_id', activeBakeryId)
+            .order('name_en', { ascending: true }),
+          supabase
+            .from('sub_recipes')
+            .select('id, name_en, name_es, prep_offset_days, yield_weight_g')
+            .eq('bakery_id', activeBakeryId)
+            .order('name_en', { ascending: true }),
+          supabase
+            .from('sub_recipe_lines')
+            .select('id, sub_recipe_id, ingredient_id, weight_g, sort_order')
+            .eq('bakery_id', activeBakeryId)
+            .order('sort_order', { ascending: true }),
+          supabase
+            .from('skus')
+            .select('id, mother_dough_id, name_en, unit_raw_weight_g, active')
+            .eq('bakery_id', activeBakeryId)
+            .order('name_en', { ascending: true }),
+          supabase
+            .from('mother_doughs')
+            .select('id, name_en')
+            .eq('bakery_id', activeBakeryId)
+            .order('name_en', { ascending: true }),
+          supabase
+            .from('sku_additions')
+            .select(
+              'id, sku_id, ingredient_id, sub_recipe_id, calc_mode, amount, stage, prep_offset_days, sort_order'
+            )
+            .eq('bakery_id', activeBakeryId)
+            .order('sort_order', { ascending: true }),
+        ]);
 
         if (!active) return;
 
@@ -300,6 +315,7 @@ export default function SubRecipesPage() {
           subRes.error ||
           subLinesRes.error ||
           skusRes.error ||
+          doughsRes.error ||
           addRes.error;
         if (firstErr) throw new Error(firstErr.message);
 
@@ -340,13 +356,35 @@ export default function SubRecipesPage() {
           lines: linesBySub.get(s.id) ?? [],
         }));
 
-        const loadedSkus: SkuOption[] = (skusRes.data ?? [])
+        const activeSkus: SkuOption[] = (skusRes.data ?? [])
           .filter((s) => s.active !== false)
           .map((s) => ({
             id: s.id,
+            motherDoughId: s.mother_dough_id ?? null,
             nameEn: s.name_en,
             unitRawWeightG: Number(s.unit_raw_weight_g ?? 0),
+            isDraft: false,
           }));
+
+        const doughIdsWithSku = new Set(
+          activeSkus
+            .map((s) => s.motherDoughId)
+            .filter((id): id is string => Boolean(id))
+        );
+
+        const draftSkus: SkuOption[] = (doughsRes.data ?? [])
+          .filter((d) => !doughIdsWithSku.has(d.id))
+          .map((d) => ({
+            id: `draft_dough_${d.id}`,
+            motherDoughId: d.id,
+            nameEn: d.name_en,
+            unitRawWeightG: 900,
+            isDraft: true,
+          }));
+
+        const loadedSkus: SkuOption[] = [...activeSkus, ...draftSkus].sort(
+          (a, b) => a.nameEn.localeCompare(b.nameEn)
+        );
 
         const loadedAdditions: SkuAdditionItem[] = (addRes.data ?? []).map(
           (a) => ({
@@ -825,16 +863,40 @@ export default function SubRecipesPage() {
       return;
     }
 
+    const targetSku = skus.find((s) => s.id === selectedSkuId);
+    if (!targetSku) return;
+
     setSaving(true);
     setError(null);
     setStatusMsg(null);
 
     try {
+      let resolvedSkuId = targetSku.id;
+
+      // Auto-create a default SKU row if this formula doesn't have one yet
+      if (targetSku.isDraft && targetSku.motherDoughId) {
+        resolvedSkuId = await ensureDefaultSkuForDough(supabase, {
+          bakeryId,
+          motherDoughId: targetSku.motherDoughId,
+          nameEn: targetSku.nameEn,
+          unitRawWeightG: targetSku.unitRawWeightG,
+        });
+
+        setSkus((prev) =>
+          prev.map((s) =>
+            s.id === targetSku.id
+              ? { ...s, id: resolvedSkuId, isDraft: false }
+              : s
+          )
+        );
+        setSelectedSkuId(resolvedSkuId);
+      }
+
       const { data: inserted, error: insErr } = await supabase
         .from('sku_additions')
         .insert({
           bakery_id: bakeryId,
-          sku_id: selectedSkuId,
+          sku_id: resolvedSkuId,
           sub_recipe_id:
             attachSourceType === 'sub_recipe' ? attachSubRecipeId : null,
           ingredient_id:
@@ -866,7 +928,9 @@ export default function SubRecipesPage() {
       };
 
       setAdditions((prev) => [...prev, created]);
-      setStatusMsg('Attached to SKU! It will now flow into Planner, Costing, and Labels.');
+      setStatusMsg(
+        'Attached to SKU! It will now flow into Planner, Costing, and Labels.'
+      );
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Failed to attach addition to SKU.'
@@ -1329,7 +1393,10 @@ export default function SubRecipesPage() {
                         value={s.id}
                         className="py-1.5 px-2 rounded"
                       >
-                        {s.nameEn} ({s.unitRawWeightG}g)
+                        {s.nameEn}{' '}
+                        {s.isDraft
+                          ? '(Formula)'
+                          : `(${s.unitRawWeightG}g)`}
                         {count > 0 ? ` · ${count} attached` : ''}
                       </option>
                     );

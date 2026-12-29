@@ -34,6 +34,7 @@ import {
 } from '@/lib/math/bakers-math';
 import BrandMark from '@/components/BrandMark';
 import { calculateDdt } from '@/lib/math/ddt';
+import { ensureDefaultSkuForDough } from '@/lib/supabase/ensureDefaultSku';
 import { createClient } from '@/lib/supabase/client';
 import {
   getEffectiveTier,
@@ -841,6 +842,15 @@ export default function FormulaBenchPage() {
         if (insDoughErr) throw new Error(insDoughErr.message);
         doughId = newDough.id;
         setActiveFormulaId(doughId);
+      }
+
+      if (doughId) {
+        await ensureDefaultSkuForDough(supabase, {
+          bakeryId: String(bakeryId),
+          motherDoughId: doughId,
+          nameEn: cleanName,
+          unitRawWeightG: effectiveUnitWeightG,
+        });
       }
 
       await supabase
