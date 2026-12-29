@@ -487,6 +487,47 @@ export default function FormulaBenchPage() {
     setSaveError(null);
   };
 
+  const handleLoadSampleSourdough = () => {
+    setActiveFormulaId(null);
+    setFormulaName('Country Sourdough');
+    setIngredientsMap(DEFAULT_INGREDIENTS);
+    setLines(INITIAL_LINES);
+    setUnitCount(2);
+    setUnitWeightG(900);
+    setInputMode('pct');
+    setGramWeightsById({});
+    setCheckedIds({});
+
+    // Set 4-factor DDT defaults in °F
+    setTempUnit('F');
+    setTargetDdt(78);
+    setAmbientTemp(76);
+    setFlourTemp(72);
+    setUseLevainTemp(true);
+    setLevainTemp(75);
+    setMixerFriction(20);
+    setTapWaterTemp(66);
+
+    // Load the first built-in timer preset (Artisan Sourdough)
+    const sourdoughPreset = Object.values(DOUGH_TIMER_PRESETS)[0];
+    if (sourdoughPreset) {
+      setProcessSteps(
+        sourdoughPreset.steps.map((s) => ({
+          id: makeStepId(),
+          name: s.name,
+          durationMins: s.durationMins,
+          note: s.note ?? '',
+        }))
+      );
+    }
+
+    setSaveError(null);
+    setSaveNotice(
+      'Loaded 2 × 900g Country Sourdough — tweak the loaves or click Save Formula to add it to your bakery.'
+    );
+    setTimeout(() => setSaveNotice(null), 5000);
+  };
+
   const handleImportFormula = (payload: ImportedRecipePayload) => {
     const nextIngMap: Record<string, IngredientRecord> = { ...ingredientsMap };
     const nextLines: MotherDoughLineRecord[] = [];
@@ -1276,6 +1317,34 @@ export default function FormulaBenchPage() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-6xl space-y-5 px-3 py-5 sm:space-y-6 sm:px-4 sm:py-6">
+        {/* First-Run Starter Banner for New Free Accounts */}
+        {userEmail && savedFormulas.length === 0 && (
+          <div
+            className={`print:hidden flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4 ${
+              benchMode
+                ? 'border-amber-500/40 bg-amber-500/10 text-zinc-100'
+                : 'border-amber-300 bg-amber-50 text-stone-900'
+            }`}
+          >
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5 text-sm font-bold text-amber-500">
+                <Sparkles className="h-4 w-4" />
+                New to FlourBench? Test-drive a live bake in one click.
+              </div>
+              <p className={`text-xs ${mutedText}`}>
+                Load a 2-loaf Country Sourdough with Baker&apos;s %, 100% liquid levain build, 4-factor DDT water temp, and fold timers—then hit <strong>Save Formula</strong>.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleLoadSampleSourdough}
+              className="shrink-0 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-bold text-stone-950 shadow-sm hover:bg-amber-400 transition cursor-pointer"
+            >
+              Load Sample Sourdough
+            </button>
+          </div>
+        )}
+
         {/* Free Tier Formula Limit Gate Banner */}
         {isBlockedNewSave && (
           <div className="print:hidden">
