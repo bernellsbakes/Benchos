@@ -579,7 +579,7 @@ export default function HomePage() {
 
           <div className="flex flex-wrap items-center gap-6">
             <a
-              href="mailto:bernellsbaking@gmail.com?subject=FlourBench%20Support"
+              href="mailto:support@flourbench.app?subject=FlourBench%20Support"
               className="transition hover:text-stone-200"
             >
               Support
