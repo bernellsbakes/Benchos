@@ -574,7 +574,7 @@ export default function HomePage() {
               <span>FlourBench</span>
             </div>
             <span className="text-stone-600">&middot;</span>
-            <span>&copy; {new Date().getFullYear()} All rights reserved.</span>
+            <span>&copy; 2027 All rights reserved.</span>
           </div>
 
           <div className="flex flex-wrap items-center gap-6">
