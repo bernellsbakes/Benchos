@@ -160,46 +160,46 @@ const PLANS: PlanItem[] = [
     name: 'Cottage',
     price: '$19',
     cadence: '/mo',
-    tagline: 'Built for micro-bakeries and cottage food producers.',
+    tagline: 'Built for home and cottage-law bakers.',
     cta: 'Choose Cottage',
-    href: '/signup?plan=cottage',
-    highlighted: true,
-    badge: 'Most Popular',
+    href: '/settings?tab=billing',
+    highlighted: false,
     features: [
       'Unlimited formulas & sub-recipes',
-      'Photo-to-gram recipe importing',
-      'Recipe costing & unit margin tracking',
-      'FDA thermal ingredient & allergen labels',
+      'Custom dough process stages & timers',
+      'Print-ready FDA & cottage food labels',
+      'Full recipe costing & margin calculator',
     ],
   },
   {
     name: 'Retail',
     price: '$49',
     cadence: '/mo',
-    tagline: 'For storefront bakeries running daily multi-SKU production.',
+    tagline: 'For brick-and-mortar retail bakeries running daily production.',
     cta: 'Choose Retail',
-    href: '/signup?plan=retail',
-    highlighted: false,
+    href: '/settings?tab=billing',
+    highlighted: true,
+    badge: 'Most Popular',
     features: [
       'Everything in Cottage',
-      'Multi-SKU Bake Day & Bowl Planner',
-      'Operations Hub & live tablet checklists',
-      'Equipment profiles & EN/ES bench sheets',
+      'Production planner & live bowl sync',
+      'Manager PIN lock & EN/ES bench sheets',
+      'Up to 3 team & bench kiosk seats',
     ],
   },
   {
     name: 'Wholesale',
     price: '$99',
     cadence: '/mo',
-    tagline: 'For high-volume kitchens managing shifts and wholesale accounts.',
+    tagline: 'For multi-station kitchens and wholesale bakeries.',
     cta: 'Choose Wholesale',
-    href: '/signup?plan=wholesale',
+    href: '/settings?tab=billing',
     highlighted: false,
     features: [
       'Everything in Retail',
-      'Multi-seat team access & Manager PIN controls',
+      'Unlimited team & bench kiosk seats',
       'High-volume bowl & production scheduling',
-      'Priority onboarding & email support',
+      'Priority onboarding & support',
     ],
   },
 ];
@@ -229,7 +229,7 @@ export default function HomePage() {
       {/* Sticky Header */}
       <header className="sticky top-0 z-50 border-b border-stone-900 bg-stone-950/85 backdrop-blur-md">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-6">
-          <Link href="/" className="flex shrink-0 items-center gap-2.5 group">
+          <Link href="/" className="group flex shrink-0 items-center gap-2.5">
             <BrandMark size="sm" />
             <span className="text-base font-bold tracking-tight text-stone-100 transition group-hover:text-amber-400">
               FlourBench
@@ -410,7 +410,7 @@ export default function HomePage() {
         {/* 8-Element Product Features Grid */}
         <section
           id="features"
-          className="scroll-mt-20 border-t border-stone-900/80 mx-auto max-w-6xl px-6 py-20"
+          className="mx-auto max-w-6xl scroll-mt-20 border-t border-stone-900/80 px-6 py-20"
         >
           <div className="max-w-2xl">
             <p className="text-xs font-semibold uppercase tracking-widest text-amber-500">
@@ -456,7 +456,7 @@ export default function HomePage() {
         {/* Full Pricing Section */}
         <section
           id="pricing"
-          className="scroll-mt-20 border-t border-stone-900/80 mx-auto max-w-6xl px-6 py-20"
+          className="mx-auto max-w-6xl scroll-mt-20 border-t border-stone-900/80 px-6 py-20"
         >
           <div className="max-w-2xl">
             <h2 className="text-3xl font-bold tracking-tight text-stone-100 sm:text-4xl">
@@ -526,7 +526,7 @@ export default function HomePage() {
         </section>
 
         {/* FAQ Section */}
-        <section className="border-t border-stone-900/80 mx-auto max-w-6xl px-6 py-16">
+        <section className="mx-auto max-w-6xl border-t border-stone-900/80 px-6 py-16">
           <h2 className="text-2xl font-bold tracking-tight text-stone-100">
             Common questions
           </h2>
@@ -569,7 +569,7 @@ export default function HomePage() {
       <footer className="border-t border-stone-900">
         <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-6 py-8 text-sm text-stone-400 sm:flex-row">
           <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2 text-stone-200 font-semibold">
+            <div className="flex items-center gap-2 font-semibold text-stone-200">
               <BrandMark size="sm" />
               <span>FlourBench</span>
             </div>
